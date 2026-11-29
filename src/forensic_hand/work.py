@@ -438,6 +438,9 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
         raise CaseError("the checker in this case (verify_case.py) cannot check scores; make a new case to use one")
     _, facts = _checked_release(raw)
     calibration = facts["calibration"]          # the calibration checked from the files inside the release
+    learned = calibration["score_settings"].get("writer_weights")
+    if learned is not None and cfg.get("writer_weights") is None:
+        cfg = {**cfg, "writer_weights": learned}   # the release names the weights; check_settings compares the rest
     try:
         calibrate.check_settings(calibration, cfg)
     except calibrate.CalibrationError as exc:
@@ -473,7 +476,8 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
     if problems:
         raise CaseError("no score: the case is outside what the test of this calibration covered:\n- "
                         + "\n- ".join(problems))
-    result = writer.compare(feats[questioned], [feats[c] for c in known], k)
+    result = writer.compare(feats[questioned], [feats[c] for c in known], k,
+                            learned["weights"] if learned is not None else None)
     lr = calibrate.apply(calibration, result["score"], cfg)
     model = calibration["model"]
     with case.ledger.lock():

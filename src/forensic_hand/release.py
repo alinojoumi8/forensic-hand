@@ -120,6 +120,9 @@ def _check_files(files: dict[str, bytes]) -> tuple[list[str], dict]:
             problems.append("the dossier tested another calibration")
         if lr.get("writers_overlap"):
             problems.append(f"{len(lr['writers_overlap'])} writer(s) of the test were also used to calibrate")
+        if lr.get("weights_writers_overlap"):
+            problems.append(f"{len(lr['weights_writers_overlap'])} writer(s) of the test were also used to "
+                            "train the weights")
         try:
             results = prereg.evaluate(criteria["marks"], lr)
             summary = {"cllr": lr["cllr"], "cllr_ci95": lr["cllr_ci95"], "misleading": lr["misleading"],

@@ -21,6 +21,7 @@ from .release import ReleaseError
 from .report import write_report
 from .seal import SealError, create_seal, timestamp_seal
 from .validation import TASKS
+from .weights import WeightsError
 
 
 def _say(text: str, stream=None) -> None:
@@ -244,6 +245,41 @@ def cmd_dataset_split(args) -> int:
     return 0
 
 
+def _score_config(args) -> dict:
+    """The config of a writer score: the known count, and the learned weights of --weights, if any."""
+    cfg = {**DEFAULTS, "score_min_known": args.min_known}
+    if getattr(args, "weights", None):
+        from .weights import load_weights, setting
+
+        cfg["writer_weights"] = setting(load_weights(args.weights))
+    return cfg
+
+
+def cmd_weights(args) -> int:
+    from .weights import save_weights, train
+
+    if Path(args.out).exists():
+        raise WeightsError(f"the file exists already; choose a new name: {args.out}")
+    if args.min_known < 2:
+        raise WeightsError("--min-known must be 2 or more")
+    body = train(args.manifests, args.propositions, config={**DEFAULTS, "score_min_known": args.min_known},
+                 strata=args.strata)
+    save_weights(body, args.out)
+    pairs, fit = body["data"]["pairs"], body["fit"]
+    _say(f"Weights: {args.out}")
+    _say(f"Propositions: {args.propositions}. Pairs: {pairs['same']} same writer, {pairs['different']} for Hd, "
+         f"{len(body['data']['writers'])} writer(s). Strata: {', '.join(body['conditions']['strata'])}")
+    for name, value in sorted(body["weights"].items(), key=lambda kv: (-kv[1], kv[0])):
+        _say(f"  {name:<13} {value:.4f}  (equal weights: {1 / len(body['weights']):.4f})")
+    _say(f"AUC on the training data itself: {fit['auc_learned']} with these weights, {fit['auc_equal']} with "
+         "equal weights. Only a test on other writers says how well they work.")
+    if body["status"] == "demo":
+        _say("Status: demo (synthetic data). A calibration that uses these weights is a demo too.")
+    _say(f"Weights hash: {body['results_sha256']}")
+    _say("Next: calibrate on the fit group with --weights, then test on the test group with --weights.")
+    return 0
+
+
 def cmd_calibrate(args) -> int:
     from .calibrate import calibrate, save_calibration
 
@@ -251,14 +287,19 @@ def cmd_calibrate(args) -> int:
         raise CalibrationError(f"the file exists already; choose a new name: {args.out}")
     if args.min_known < 2:
         raise CalibrationError("--min-known must be 2 or more")
-    body = calibrate(args.manifests, args.propositions, config={**DEFAULTS, "score_min_known": args.min_known},
-                     strata=args.strata)
+    body = calibrate(args.manifests, args.propositions, config=_score_config(args), strata=args.strata)
     save_calibration(body, args.out)
     model, pairs = body["model"], body["data"]["pairs"]
     _say(f"Calibration: {args.out}")
     _say(f"Propositions: {args.propositions}. Pairs: {pairs['same']} same writer, {pairs['different']} for Hd, "
          f"{len(body['data']['writers'])} writer(s). Strata: {', '.join(body['conditions']['strata'])}")
     _say(f"Model: log10 LR = {model['a']} x score + {model['b']}, kept between {model['lower']} and {model['upper']}")
+    learned = body["score_settings"].get("writer_weights")
+    if learned:
+        _say(f"Score: learned weights {learned['results_sha256'][:16]}... ({learned['status']}). "
+             "Test it with the same --weights.")
+        if body["data"]["weights_writers_overlap"]:
+            _say(f"Caution: {len(body['data']['weights_writers_overlap'])} writer(s) also trained the weights.")
     if body["status"] == "demo":
         _say("Status: demo (synthetic data). A case can never use it.")
     else:
@@ -278,7 +319,7 @@ def cmd_validate(args) -> int:
     criteria = load_criteria(args.criteria) if args.criteria else None
     dossier = run_validation(args.manifests, purpose=args.purpose, blur_samples=args.blur_samples,
                              jpeg_samples=args.jpeg_samples, calibration=calibration, criteria=criteria,
-                             config={**DEFAULTS, "score_min_known": args.min_known}, tasks=args.tasks)
+                             config=_score_config(args), tasks=args.tasks)
     path = write_dossier(dossier, args.out)
     tasks = dossier["tasks"]
     if "copy-check" in tasks:
@@ -304,6 +345,9 @@ def cmd_validate(args) -> int:
              f"{lr['cllr_ci95'][1]}); misleading for Hp {mis['hp']['rate']}, for Hd {mis['hd']['rate']}")
         if lr["writers_overlap"]:
             _say(f"Warning: {len(lr['writers_overlap'])} writer(s) were also used to calibrate: not a fair test.")
+        if lr.get("weights_writers_overlap"):
+            _say(f"Warning: {len(lr['weights_writers_overlap'])} writer(s) were also used to train the weights: "
+                 "not a fair test.")
     marks = dossier.get("pass_marks")
     if marks:
         failed = [r["mark"] for r in marks["results"] if not r["pass"]]
@@ -571,6 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="known signatures per comparison for the raw writer score (default: %(default)s)")
     p.add_argument("--tasks", nargs="+", choices=list(TASKS), metavar="TASK",
                    help=f"run only these tasks: {', '.join(TASKS)} (default: all)")
+    p.add_argument("--weights", help="score with these learned weights (the same as the calibration)")
     p.set_defaults(func=cmd_validate)
 
     p = sub.add_parser("calibrate", help="fit the writer score to a likelihood ratio (Stage 4)")
@@ -581,7 +626,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strata", nargs="+", help="only these conditions (default: all in the data)")
     p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
                    help="known signatures per comparison (default: %(default)s)")
+    p.add_argument("--weights", help="score with these learned weights (fhand weights)")
     p.set_defaults(func=cmd_calibrate)
+
+    p = sub.add_parser("weights", help="learn one weight for each measure group of the writer score (training)")
+    p.add_argument("manifests", nargs="+", metavar="MANIFEST",
+                   help="the train group (dataset split --train-share); its licence and consent must allow train")
+    p.add_argument("--propositions", default="skilled-forgery", choices=list(PROPOSITIONS),
+                   help="the pairs for Hd to learn from (default: %(default)s)")
+    p.add_argument("--out", required=True, help="new weights file (JSON)")
+    p.add_argument("--strata", nargs="+", help="only these conditions (default: all in the data)")
+    p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
+                   help="known signatures per comparison (default: %(default)s)")
+    p.set_defaults(func=cmd_weights)
 
     p = sub.add_parser("prereg", help="write the pass marks for a calibration before its test (Stage 4)")
     p.add_argument("calibration", help="the calibration file to test")
@@ -625,7 +682,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         return args.func(args)
-    except (CaseError, ExportError, LedgerError, DatasetError, CalibrationError, PreregError, ReleaseError) as exc:
+    except (CaseError, ExportError, LedgerError, DatasetError, CalibrationError, PreregError, ReleaseError,
+            WeightsError) as exc:
         _error(str(exc))
         return 2
     except SealError as exc:

@@ -235,8 +235,28 @@ def distance(kind: str, a, b) -> float:
     return abs(float(a) - float(b))
 
 
-def compare(questioned: dict, knowns: list[dict], min_known: int) -> dict:
-    """Raw score of a questioned signature against the known signatures of one writer."""
+WEIGHTS_SUM_TOLERANCE = 1e-5
+
+
+def check_weights(weights) -> None:
+    """Learned weights: one for each group, each 0 or more, together 1."""
+    if not isinstance(weights, dict) or set(weights) != set(GROUPS):
+        raise ScoreError(f"the weights need one value for each of the {len(GROUPS)} groups: {', '.join(GROUPS)}")
+    for name, value in weights.items():
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+            raise ScoreError(f"the weights must be numbers of 0 or more; {name} has {value!r}")
+    if abs(sum(weights.values()) - 1.0) > WEIGHTS_SUM_TOLERANCE:
+        raise ScoreError(f"the weights must add up to 1; they add up to {sum(weights.values())}")
+
+
+def compare(questioned: dict, knowns: list[dict], min_known: int, weights: dict | None = None) -> dict:
+    """Raw score of a questioned signature against the known signatures of one writer.
+
+    With learned weights (see the weights module) the score is minus the weighted sum of ln(ratio), in
+    place of minus the mean. Each group then also shows its weight.
+    """
+    if weights is not None:
+        check_weights(weights)
     if len(knowns) < min_known:
         raise ScoreError(f"the score needs {min_known} or more known signatures with clear ink; "
                          f"it has {len(knowns)}")
@@ -255,5 +275,11 @@ def compare(questioned: dict, knowns: list[dict], min_known: int) -> dict:
         log_ratio = max(-LOG_RATIO_LIMIT, min(LOG_RATIO_LIMIT, math.log(ratio)))
         logs.append(log_ratio)
         groups[name] = {"distance": _r(d), "spread": _r(s), "ratio": round(ratio, 4), "log_ratio": round(log_ratio, 4)}
-    return {"score": round(-float(np.mean(logs)), 6), "groups": groups, "known_count": len(knowns),
+        if weights is not None:
+            groups[name]["weight"] = float(weights[name])
+    if weights is None:
+        score = -float(np.mean(logs))
+    else:
+        score = -float(sum(weights[name] * value for name, value in zip(GROUPS, logs, strict=True)))
+    return {"score": round(score, 6), "groups": groups, "known_count": len(knowns),
             "feature_version": FEATURE_VERSION}

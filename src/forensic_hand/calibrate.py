@@ -114,7 +114,11 @@ def bounds(same_log10, diff_log10) -> tuple[float, float]:
 # ---------------------------------------------------------------- the calibration file
 
 def score_settings(cfg: dict) -> dict:
-    return {"feature_version": writer.FEATURE_VERSION, **{k: cfg[k] for k in SCORE_SETTINGS}}
+    """The settings that a score depends on. Learned weights (weights.setting) are part of them."""
+    out = {"feature_version": writer.FEATURE_VERSION, **{k: cfg[k] for k in SCORE_SETTINGS}}
+    if cfg.get("writer_weights") is not None:
+        out["writer_weights"] = cfg["writer_weights"]
+    return out
 
 
 def _hash(body: dict) -> str:
@@ -178,9 +182,11 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
     fitted_diff = [min(upper, max(lower, v)) for v in raw_diff]
     items = [i for _, its in sets for i in its]
     dpis = sorted({int(v) for i in items for v in (i.get("dpi") or [])})
+    learned = cfg.get("writer_weights")
+    demo = any(d["synthetic"] for d in described) or (learned is not None and learned.get("status") != "candidate")
     body = {
         "kind": "forensic-hand calibration", "format": FORMAT,
-        "status": "demo" if any(d["synthetic"] for d in described) else "candidate",
+        "status": "demo" if demo else "candidate",
         "tool": {"name": TOOL_NAME, "version": __version__},
         "propositions": {"id": propositions, **PROPOSITIONS[propositions]},
         "feature_version": writer.FEATURE_VERSION,
@@ -191,7 +197,8 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
                        "known_stratum": "clean", "dpi": [dpis[0], dpis[-1]] if dpis else None,
                        "captures": sorted({str(i.get("capture")) for i in items if i.get("capture")})},
         "data": {"datasets": described, "writers": writers,
-                 "pairs": {"same": len(same), "different": len(diff)}},
+                 "pairs": {"same": len(same), "different": len(diff)},
+                 **({"weights_writers_overlap": sorted(set(writers) & set(learned["writers"]))} if learned else {})},
         "fit": {"note": "measured on the calibration data itself; a validation on other writers is needed",
                 "cllr": round(metrics.cllr(fitted_same, fitted_diff), 6),
                 "cllr_min": round(metrics.cllr_min(same_x, diff_x), 6)},

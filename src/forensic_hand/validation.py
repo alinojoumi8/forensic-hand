@@ -199,7 +199,7 @@ def _score_rows(scores: dict) -> dict:
     return row
 
 
-def score_comparisons(sets, cfg: dict) -> dict[str, dict[str, list]]:
+def score_comparisons(sets, cfg: dict, pick=None) -> dict[str, dict[str, list]]:
     """Raw writer scores per stratum: genuine (positives), skilled forgeries and other writers.
 
     Each writer with min_known + 1 or more clean genuine signatures takes part. Known set: min_known
@@ -208,9 +208,12 @@ def score_comparisons(sets, cfg: dict) -> dict[str, dict[str, list]]:
     against the first min_known. The questioned item carries the stratum's degradation; the knowns are clean.
     Each comparison is (score, writer_id, source): the writer lets later steps resample by writer, and
     source ("<set number>:<item id>") names the clean original of the questioned item, so that scans of one
-    signature in several conditions count as one signature.
+    signature in several conditions count as one signature. The score uses the learned weights of the config
+    (writer_weights), if any. pick, if given, takes another value than the score from each writer.compare result.
     """
     k = int(cfg["score_min_known"])
+    learned = cfg.get("writer_weights")
+    weights = learned["weights"] if learned is not None else None
     cache: dict[str, dict | None] = {}
 
     def feat(manifest, item):
@@ -222,7 +225,8 @@ def score_comparisons(sets, cfg: dict) -> dict[str, dict[str, list]]:
         valid = [f for f in knowns if f is not None]
         if q is None or len(valid) < k:
             return None
-        return writer.compare(q, valid, k)["score"]
+        result = writer.compare(q, valid, k, weights)
+        return result["score"] if pick is None else pick(result)
 
     out: dict[str, dict[str, list]] = {}
     for mi, (manifest, items) in enumerate(sets):
@@ -264,6 +268,10 @@ def writer_score_task(sets, cfg: dict) -> dict:
     k = int(cfg["score_min_known"])
     head = {"feature_version": writer.FEATURE_VERSION, "min_known": k,
             "groups": {name: text for name, (_, text) in writer.GROUPS.items()}}
+    learned = cfg.get("writer_weights")
+    if learned is not None:
+        head["weights"] = {"results_sha256": learned["results_sha256"], "status": learned["status"],
+                           "weights": learned["weights"]}
     per_stratum = score_comparisons(sets, cfg)
     if not per_stratum:
         return {**head, "skipped": f"needs {k + 1} or more genuine signatures per writer (clean scans): "
@@ -272,8 +280,9 @@ def writer_score_task(sets, cfg: dict) -> dict:
     pooled = {kind: [x for b in plain.values() for x in b[kind]] for kind in ("positives", *SCORE_NEGATIVES)}
     return {
         **head,
-        "method": ("minus the mean over the measures of ln((distance to the knowns + floor) / (distance "
-                   "between the knowns + floor)); 0 = as close as the knowns are to each other"),
+        "method": (("minus the weighted sum (learned weights)" if learned is not None else "minus the mean")
+                   + " over the measures of ln((distance to the knowns + floor) / (distance between the knowns "
+                   "+ floor)); 0 = as close as the knowns are to each other"),
         "pairs": {"positives": "a genuine signature against other genuine signatures of the same writer",
                   "skilled-forgery": "a skilled forgery against the genuine signatures it imitates",
                   "other-writer": "a genuine signature of another writer against the known writer"},
@@ -346,6 +355,7 @@ def lr_task(sets, cfg: dict, calibration: dict) -> dict:
         "hd_pairs_min_per_writer": min(hd_per_writer.values()),
         "forgers": _forgers(sets, {r[4] for r in rows if r[1] == 0}) if prop == "skilled-forgery" else None,
         "writers_overlap": sorted(set(writers) & set(calibration["data"]["writers"])),
+        "weights_writers_overlap": sorted(set(writers) & set((cfg.get("writer_weights") or {}).get("writers", []))),
         "cllr": _r(value), "cllr_min": _r(minimum), "cllr_cal": _r(value - minimum),
         "cllr_ci95": [_r(v) for v in metrics.bootstrap(rows, boot_cllr)],
         "misleading": misleading,
@@ -643,6 +653,10 @@ def _lr_html(task: dict) -> str:
     if task["writers_overlap"]:
         parts.append("<div class='banner'><strong>Writers were used to calibrate and are tested again:</strong> "
                      f"{_e(', '.join(task['writers_overlap']))}. This is not a fair test. A release refuses it.</div>")
+    if task.get("weights_writers_overlap"):
+        parts.append("<div class='banner'><strong>Writers were used to train the weights and are tested again:"
+                     f"</strong> {_e(', '.join(task['weights_writers_overlap']))}. This is not a fair test. "
+                     "A release refuses it.</div>")
     mis = task["misleading"]
 
     def rate(m):

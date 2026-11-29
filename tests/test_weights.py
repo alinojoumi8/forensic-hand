@@ -137,7 +137,7 @@ def test_weights_on_synthetic_data_are_a_demo_and_record_what_they_learned_from(
     assert body["kind"] == "forensic-hand writer weights" and body["format"] == 1 and body["status"] == "demo"
     assert body["propositions"] == "skilled-forgery" and body["feature_version"] == writer.FEATURE_VERSION
     assert set(body["weights"]) == set(NAMES) and math.isclose(sum(body["weights"].values()), 1.0, abs_tol=1e-6)
-    assert body["data"]["writers"] == ["a01", "a02", "a03", "a04"]
+    assert body["data"]["writers"] == ["a001", "a002", "a003", "a004"]
     assert body["data"]["pairs"]["same"] > 0 and body["data"]["pairs"]["different"] > 0
     assert 0 <= body["fit"]["auc_equal"] <= 1 and 0 <= body["fit"]["auc_learned"] <= 1
     assert "training data itself" in body["fit"]["note"]
@@ -201,7 +201,7 @@ def test_the_test_reports_writers_who_also_trained_the_weights(sets, body):
     assert fair["lr"]["weights_writers_overlap"] == []
     assert fair["writer-score"]["weights"]["results_sha256"] == body["results_sha256"]
     unfair = run_validation([sets["train"]], config=cfg, calibration=calibration, tasks=["writer-score"])["tasks"]
-    assert unfair["lr"]["weights_writers_overlap"] == ["a01", "a02", "a03", "a04"]
+    assert unfair["lr"]["weights_writers_overlap"] == ["a001", "a002", "a003", "a004"]
 
 
 # ---------------------------------------------------------------- weights in a release and in a case
