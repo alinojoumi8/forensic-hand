@@ -154,6 +154,10 @@ def cmd_dataset_verify(args) -> int:
     data = manifest.data
     _say(f"Dataset: {data['title']}{' (synthetic)' if data['synthetic'] else ''}")
     _say(f"Licence: {data['license']['class']}: {data['license']['name']}")
+    perm = data["license"].get("permission")
+    if perm:
+        _say(f"Permission: {', '.join(perm['uses'])} (written permission from {perm['granted_by']}, "
+             f"dated {perm['date']}; kept: {perm['reference']})")
     _say(f"Items:   {len(manifest.items)} from {len({i['writer_id'] for i in manifest.items})} writer(s)")
     _say(f"Consent: {'required, ' + str(len(data['consent']['records'])) + ' record(s)' if data['consent']['required'] else 'not required'}")
     for problem in problems:
@@ -199,6 +203,20 @@ def cmd_dataset_import(args) -> int:
         _say("Dry run: nothing was written.")
     else:
         _say(f"Manifest: {out}")
+    return 0
+
+
+def cmd_dataset_permit(args) -> int:
+    from .datasets import add_permission, license_uses
+
+    data = add_permission(args.manifest, args.uses, granted_by=args.granted_by, date=args.date,
+                          reference=args.reference, out=args.out)
+    _say(f"Permission recorded: {', '.join(data['license']['permission']['uses'])} "
+         f"(from {args.granted_by}, dated {args.date})")
+    _say(f"The licence now allows: {', '.join(u for u in USES if u in license_uses(data))}")
+    _say(f"New manifest: {args.out}")
+    _say("The old manifest is not changed. Use the new one, and keep the written permission where the record "
+         "says.")
     return 0
 
 
@@ -588,6 +606,16 @@ def build_parser() -> argparse.ArgumentParser:
                                  "(default: manifest.json in the folder)")
     q.add_argument("--dry-run", action="store_true", help="show what matches; write nothing")
     q.set_defaults(func=cmd_dataset_import)
+    q = dsub.add_parser("permit", help="record a written permission from the rights holder for more uses")
+    q.add_argument("manifest")
+    q.add_argument("--uses", nargs="+", required=True, choices=list(USES), help="the uses the permission adds")
+    q.add_argument("--granted-by", required=True, help="who gave the permission (the rights holder)")
+    q.add_argument("--date", required=True, help="the date of the permission, YYYY-MM-DD")
+    q.add_argument("--reference", required=True,
+                   help="where the written permission is kept (for example: the email, its date and sender)")
+    q.add_argument("--out", required=True, help="the new manifest, in the same folder (an old file is never "
+                                                "replaced)")
+    q.set_defaults(func=cmd_dataset_permit)
     q = dsub.add_parser("split", help="split a collection into a fit group and a test group of writers (Stage 4)")
     q.add_argument("manifest")
     q.add_argument("--seed", type=int, required=True,
