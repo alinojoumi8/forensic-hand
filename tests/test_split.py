@@ -210,3 +210,73 @@ def test_a_calibration_on_the_fit_group_shares_no_writer_with_the_test_group(tmp
     calibration = cal.calibrate([done["fit"]["path"]], "skilled-forgery", config=cfg)
     lr = run_validation([done["test"]["path"]], config=cfg, calibration=calibration, tasks=["writer-score"])["tasks"]["lr"]
     assert lr["writers_overlap"] == [] and lr["writers"] == len(done["test"]["writers"])
+
+
+# ---------------------------------------------------------------- a third group: the train group (training, step 2)
+
+def _train_order(seed, writers):
+    return sorted(writers, key=lambda w: hashlib.sha256(f"{seed}:train:{w}".encode()).hexdigest())
+
+
+def test_a_train_share_makes_a_third_group_with_no_writer_in_two_groups(tmp_path):
+    path = _people(tmp_path)
+    done = ds.split_manifest(path, seed=7, test_share=0.5, train_share=0.25)
+    groups = {g: ds.load_manifest(done[g]["path"]) for g in ("train", "fit", "test")}
+    sizes = {g: len(_writers(m)) for g, m in groups.items()}
+    assert sizes == {"train": 5, "fit": 5, "test": 10}
+    assert not (_writers(groups["train"]) & (_writers(groups["fit"]) | _writers(groups["test"])))
+    assert sum(len(m.items) for m in groups.values()) == 20 * 5
+    assert all(ds.verify(m) == [] for m in groups.values())
+    split = groups["train"].data["split"]
+    assert (split["group"], split["purpose"], split["seed"], split["train_share"]) == ("train", "train", 7, 0.25)
+    assert done["train"]["purpose"] == "train" and (path.parent / "manifest-train.json").is_file()
+
+
+def test_the_test_group_stays_the_same_when_a_train_group_is_added(tmp_path):
+    # The SOHI test group was made before any training: adding a train group must not change it.
+    path = _people(tmp_path, writers=23)
+    for seed in (1, 7, 20261127):
+        two = ds.split_manifest(path, seed=seed, dry_run=True)
+        three = ds.split_manifest(path, seed=seed, train_share=0.25, dry_run=True)
+        assert three["test"]["writers"] == two["test"]["writers"]
+        assert sorted(three["train"]["writers"] + three["fit"]["writers"]) == two["fit"]["writers"]
+
+
+def test_the_train_group_comes_from_the_fit_side_in_a_seeded_order(tmp_path):
+    path = _people(tmp_path)
+    two = ds.split_manifest(path, seed=7, dry_run=True)
+    three = ds.split_manifest(path, seed=7, train_share=0.25, dry_run=True)
+    assert three["train"]["writers"] == sorted(_train_order(7, two["fit"]["writers"])[:5])
+    assert "train" in three["method"]
+
+
+def test_consent_decides_who_may_train(tmp_path):
+    scopes = {"w01": ["train"], "w02": ["calibrate", "publish"], "w03": ["benchmark"]}
+    done = ds.split_manifest(_people(tmp_path, scopes=scopes), seed=7, train_share=0.25, dry_run=True)
+    assert "w01" in done["train"]["writers"] and done["forced"]["train"] == ["w01"]
+    assert "w02" not in done["train"]["writers"]
+    assert done["left_out"] == ["w03"]
+
+
+def test_people_in_two_of_the_three_groups_are_reported(tmp_path):
+    done = ds.split_manifest(_people(tmp_path), seed=7, train_share=0.25, dry_run=True)
+    assert done["people_in_both_groups"] == ["f1", "f2"]
+
+
+@pytest.mark.parametrize("test_share,train_share", [(0.5, 0.5), (0.6, 0.5), (0.5, -0.1), (0.5, 1), (0.5, float("nan"))])
+def test_shares_that_leave_no_fit_group_are_refused(tmp_path, test_share, train_share):
+    with pytest.raises(DatasetError, match="train share"):
+        ds.split_manifest(_people(tmp_path), seed=7, test_share=test_share, train_share=train_share, dry_run=True)
+
+
+def test_without_a_train_share_there_is_no_train_group(tmp_path):
+    done = ds.split_manifest(_people(tmp_path), seed=7, dry_run=True)
+    assert "train" not in done and set(done["forced"]) == {"fit", "test"}
+
+
+def test_the_split_command_makes_a_train_group(tmp_path, capsys):
+    path = _people(tmp_path)
+    assert main(["dataset", "split", str(path), "--seed", "7", "--train-share", "0.25"]) == 0
+    out = capsys.readouterr().out
+    assert "Train group (to train): 5 writer(s)" in out and "Fit group (to calibrate): 5 writer(s)" in out
+    assert all((path.parent / f"manifest-{g}.json").is_file() for g in ("train", "fit", "test"))
