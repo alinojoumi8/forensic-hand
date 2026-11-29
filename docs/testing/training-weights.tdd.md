@@ -27,6 +27,8 @@ signatures.
 | GREEN: weights | 969c489 | `pytest tests/test_weights.py`; whole suite | 23 passed; 500 passed |
 | RED: CodeRabbit review 22 | b5358d1 | `pytest tests/test_weights.py -k questioned_one` | fails: `'w004' in ['w001', 'w002', 'w003']` |
 | GREEN: CodeRabbit review 22 | 144f704 | `pytest tests/test_weights.py tests/test_split.py tests/test_calibrate.py` | 88 passed |
+| RED: CodeRabbit review 23 | ba05a1e | `pytest tests/test_weights.py -k "questioned or known_writers"` | 2 fail: the refusal says "from 2 writer(s)" with 1 known writer; the overlap is `[]`, not `['w004']` |
+| GREEN: CodeRabbit review 23 | 4faa867 | `pytest tests/test_weights.py tests/test_calibrate.py tests/test_split.py tests/test_release.py`; whole suite | 114 passed; 503 passed |
 | Coverage | 144f704 | `pytest --cov=forensic_hand` (whole suite) | 501 passed; `weights.py` 89%, `writer.py` 98%, `datasets.py` 92%, `calibrate.py` 96%, `validation.py` 99%, total 91% |
 | Lint | | `ruff check --line-length 110 src tests` | all checks passed |
 
@@ -52,6 +54,8 @@ signatures.
 | 16 | Research-only data cannot train | `test_research_only_data_cannot_train` |
 | 17 | A weights file is never replaced, and a changed one is refused | `test_a_weights_file_is_never_replaced_and_a_changed_one_is_refused` |
 | 18 | The writer of a questioned signature in other-writer pairs counts as a writer who trained | `test_a_writer_whose_signature_was_only_a_questioned_one_is_recorded` |
+| 18a | The refusal to train counts known writers | `test_too_few_known_writers_are_counted_as_known_writers` |
+| 18b | A test writer who gave only a questioned signature and also trained the weights is reported | `test_a_test_writer_who_gave_only_a_questioned_signature_is_reported` |
 | 19 | A calibration records its weights and refuses a score made without them, and the other way round | `test_a_calibration_records_its_weights_and_refuses_a_score_without_them` |
 | 20 | Demo weights make a demo calibration, even on real data | `test_demo_weights_make_a_demo_calibration_even_on_real_data` |
 | 21 | The test reports writers who also trained the weights | `test_the_test_reports_writers_who_also_trained_the_weights` |
@@ -93,10 +97,18 @@ as internal benchmarks only; their results stay local (research-only licences).
 | 3 | The tamper test swaps two weights that may be equal | Fixed (b5358d1): the test moves weight from the largest to the smallest |
 | 4 | Forgers in the consent test have no train consent | No change: forger consent is checked when the items are used (`usable_items`), as for the fit and test groups |
 
+## CodeRabbit review 23 (the fix and the docs above)
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | The refusal to train reports all writers but counts known writers | Fixed (4faa867): it says "known writer(s)" |
+| 2 | The test checks only known test writers for an overlap with the weights | Fixed (4faa867): the LR test checks the writers of questioned signatures too, for the calibration and for the weights |
+
 ## Known gaps
 
 - The calibration records only the known writers (`data.writers`), as before. In other-writer pairs the
-  writers of the questioned signatures are not in that list. This was already so before this branch.
+  writers of the questioned signatures are not in that list. This was already so before this branch. The test
+  side now checks all its writers against that list.
 - Weights learned on one collection may learn that collection (its forgers, pens and scans). A test on a
   collection that was left out of training is needed before weights are used for a new collection.
 - Research-only sets cannot train until a permission record exists (step 1, left out).
