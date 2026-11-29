@@ -93,6 +93,10 @@ A screen is only useful when its error rates are known. Stage 3 measures them.
   who agreed to calibrate only joins the fit group, publish only the test group. At a share of one half the
   fit group is not the smaller one, unless consent decides otherwise; the command then says so. It warns
   about people whose handwriting is in both groups, for example a forger who imitated writers of both groups.
+- `dataset split --train-share 0.25` also makes a **train group** (to train), from the fit side. The test
+  group stays exactly the same as without it, so a test group that was made before any training stays the
+  test group. The order of the train group comes from the SHA-256 of `<seed>:train:<writer id>`. Consent
+  decides first: a writer who agreed to train only joins the train group.
 
 ```powershell
 .\.venv\Scripts\fhand.exe dataset split data\pilot\manifest.json --seed 20270115 --dry-run
@@ -106,6 +110,17 @@ A screen is only useful when its error rates are known. Stage 3 measures them.
 - `validate --calibration FILE` measures a calibration on other writers: Cllr (0 is perfect, 1 is no
   better than always saying LR 1), Cllr-min, the rates of misleading evidence with 95% intervals that
   resample whole writers, and a Tippett plot. It warns when a writer was also used to calibrate.
+- `weights` learns one **weight for each measure group** on the train group, in place of the same weight
+  for all (training, step 3). The score stays explainable: each weight is 0 or more, the weights add up to
+  1, and each group of a score shows its weight. Licence and consent must allow `train`. Then give the same
+  `--weights FILE` to `calibrate` and to `validate`: the weights become part of the score settings, so a
+  calibration refuses a score made with other weights, and a case scores with the weights of its release.
+  Weights learned on synthetic data are a demo, and so is any calibration that uses them. The test warns,
+  and a release refuses, when a test writer also trained the weights.
+
+```powershell
+.\.venv\Scripts\fhand.exe weights data\pilot\manifest-train.json --propositions skilled-forgery --out data\weights.json
+```
 
 ```powershell
 .\.venv\Scripts\fhand.exe synth data\cal-set --writers 20 --genuine 8 --forgeries 3 --seed 4 --writer-prefix c
@@ -123,7 +138,8 @@ A screen is only useful when its error rates are known. Stage 3 measures them.
   (`prereg`), time stamp them (`stamp-file`), and only then run the test with `validate --purpose publish
   --calibration ... --criteria ...`. Time stamp the dossier, then run `release`. It refuses if the data was
   synthetic, if a file changed after its stamp, if the test was stamped before the pass marks, if it tested
-  other data than the marks named, if a test writer was also used to calibrate, or if any mark failed.
+  other data than the marks named, if a test writer was also used to calibrate or to train the weights, or if any
+  mark failed.
   The stamps prove the order of the files; they cannot prove that nobody ran the test earlier. Keep the
   test data unopened until the marks are stamped. The proposed marks (Cllr 0.5 or less, misleading evidence
   for Hd 5% or less, 30 writers, 5 forgeries per writer, 2 forgers) must be confirmed with examiners.
@@ -214,9 +230,10 @@ and the workbench Score button says **Locked**.
 | `fhand dataset verify MANIFEST` | Check every file of a dataset against its manifest |
 | `fhand dataset build FOLDER --csv items.csv ...` | Make a manifest for a real collection |
 | `fhand dataset import FOLDER --preset cedar\|bhsig260 (or --pattern ...) ...` | Make a manifest from file names (public sets) |
-| `fhand dataset split MANIFEST --seed N [--test-share 0.5] [--dry-run]` | Split a collection into a fit group and a test group of writers |
-| `fhand validate MANIFEST --out FOLDER [--tasks ...] [--calibration FILE]` | Measure the screens (and the LRs of a calibration) and write a validation dossier |
-| `fhand calibrate MANIFEST --propositions skilled-forgery\|other-writer --out FILE` | Fit the writer score to a likelihood ratio |
+| `fhand dataset split MANIFEST --seed N [--test-share 0.5] [--train-share 0.25] [--dry-run]` | Split a collection into a fit group and a test group of writers (and a train group) |
+| `fhand validate MANIFEST --out FOLDER [--tasks ...] [--calibration FILE] [--weights FILE]` | Measure the screens (and the LRs of a calibration) and write a validation dossier |
+| `fhand weights MANIFEST --propositions skilled-forgery\|other-writer --out FILE` | Learn one weight for each measure group of the writer score |
+| `fhand calibrate MANIFEST --propositions skilled-forgery\|other-writer --out FILE [--weights FILE]` | Fit the writer score to a likelihood ratio |
 | `fhand prereg CALIBRATION --test MANIFEST --out FILE [--cllr-max 0.5 ...]` | Write the pass marks before the test |
 | `fhand stamp-file FILE` | Get a trusted time stamp for a file (sends one hash out) |
 | `fhand release --calibration C --criteria M --dossier D --out FILE` | Release a calibration that passed every check |
@@ -296,6 +313,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 | `src/forensic_hand/synth.py`, `datasets.py`, `validation.py`, `metrics.py` | Test data, licence and consent gates, validation |
 | `src/forensic_hand/writer.py` | The measures of a signature and the raw writer score (Stage 4) |
 | `src/forensic_hand/calibrate.py` | Score to likelihood ratio: fit, bounds, calibration file (Stage 4) |
+| `src/forensic_hand/weights.py` | Learned weights for the measure groups of the writer score (training) |
 | `src/forensic_hand/prereg.py`, `release.py` | Pass marks, file time stamps and the release gate (Stage 4) |
 
 ## License
