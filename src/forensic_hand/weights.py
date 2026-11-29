@@ -119,8 +119,13 @@ def train(manifest_paths, propositions: str, config: dict | None = None, strata=
     chosen = sorted(comparisons) if strata is None else sorted(s for s in comparisons if s in set(strata))
     same = [c for s in chosen for c in comparisons[s]["positives"] if c[0] is not None]
     diff = [c for s in chosen for c in comparisons[s][propositions] if c[0] is not None]
-    writers = sorted({c[1] for c in same} | {c[1] for c in diff})
-    if len(same) < cal.MIN_PAIRS or len(diff) < cal.MIN_PAIRS or len(writers) < cal.MIN_WRITERS:
+    known_writers = {c[1] for c in same} | {c[1] for c in diff}
+    # Every writer whose own signature took part: the known writers, and the writers of the questioned
+    # signatures (in other-writer pairs these are other people). A later test on any of them is not fair.
+    # (CodeRabbit review 22.)
+    item_writer = {f"{mi}:{i['item_id']}": i["writer_id"] for mi, (_, items) in enumerate(sets) for i in items}
+    writers = sorted(known_writers | {item_writer[c[2]] for c in same + diff})
+    if len(same) < cal.MIN_PAIRS or len(diff) < cal.MIN_PAIRS or len(known_writers) < cal.MIN_WRITERS:
         left = "; ".join(f"{k}: {v}" for k, v in sorted(excluded.items())) or "none"
         raise WeightsError(
             f"too few comparisons to train: {len(same)} same-writer and {len(diff)} {propositions} pairs from "
