@@ -416,10 +416,16 @@ def build_from_names(folder, title, license_class, license_name, preset=None, pa
 # ---------------------------------------------------------------- a fit group and a test group (Stage 4, Phase 5)
 
 SPLIT_GROUPS = {"fit": "calibrate", "test": "publish"}
+TRAIN_GROUP = "train"                     # its purpose has the same name
 SPLIT_METHOD = ("test target = floor(test share x the writers who may join a group). A writer whose consent allows one "
                 "group only goes there; those in the test group count toward the target. The rest of the target "
                 "comes from the writers free to join either group, in the order of the SHA-256 of "
                 "'<seed>:<writer id>' (hex text), as many as there are; the other free writers join the fit group.")
+TRAIN_METHOD = (" With a train share, the test group is made first, as above, and does not change. train target = "
+                "floor(train share x the writers who may join a group). A writer whose consent allows train only "
+                "goes to the train group and counts toward the target. The rest of the target comes from the fit "
+                "group writers whose consent allows train, in the order of the SHA-256 of '<seed>:train:<writer id>' "
+                "(hex text); the others stay in the fit group.")
 
 
 def _split_key(seed: int, writer: str) -> str:
@@ -432,32 +438,41 @@ def _writers_for(manifest: Manifest, purpose: str) -> set[str]:
     return {i["writer_id"] for i in used if i["kind"] == "genuine"}
 
 
+def _share_ok(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+
+
 def split_manifest(path, seed: int, test_share: float = 0.5, fit_out=None, test_out=None,
-                   dry_run: bool = False) -> dict:
+                   dry_run: bool = False, train_share: float = 0.0, train_out=None) -> dict:
     """Split a collection into a fit group (to calibrate) and a test group (to publish) with no writer in both.
 
     Each item goes with its writer; a skilled forgery goes with the writer it imitates. The order of the
     writers comes from the seed (see SPLIT_METHOD), so anyone can repeat the split. Consent decides first: a
     writer whose consent covers only calibrate joins the fit group, only publish the test group, and neither is
-    left out. Split before you look at any result, and write the seed down. People whose handwriting is in both
+    left out. Split before you look at any result, and write the seed down. People whose handwriting is in two
     groups (for example a forger who imitated writers of both groups) are reported, not moved.
+
+    With a train share above 0 a third group (to train) comes from the fit side. The test group is then the
+    same as without it, so a test group made before any training stays the test group (see TRAIN_METHOD).
     """
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise DatasetError("the seed must be a whole number")
-    if isinstance(test_share, bool) or not isinstance(test_share, int | float) or not math.isfinite(test_share) \
-            or not 0 < test_share < 1:
+    if not _share_ok(test_share) or not 0 < test_share < 1:
         raise DatasetError("the test share must be a number between 0 and 1, for example 0.5")
+    if not _share_ok(train_share) or not 0 <= train_share < 1 or test_share + train_share >= 1:
+        raise DatasetError("the train share must be 0 or more, and the test share plus the train share must be "
+                           "less than 1, so that the fit group keeps writers (for example 0.5 and 0.25)")
     source = load_manifest(path)
-    outs = {g: Path(out) if out else source.path.with_name(f"{source.path.stem}-{g}.json")
-            for g, out in (("fit", fit_out), ("test", test_out))}
+    names = [("fit", fit_out), ("test", test_out)] + ([(TRAIN_GROUP, train_out)] if train_share > 0 else [])
+    outs = {g: Path(out) if out else source.path.with_name(f"{source.path.stem}-{g}.json") for g, out in names}
     for group, out in outs.items():
         if out.resolve().parent != source.folder.resolve():
             raise DatasetError(f"save the {group} manifest in the folder of the source manifest, so that its "
                                f"file paths stay right: {out}")
         if not dry_run and out.exists():
             raise DatasetError(f"the file exists already; choose a new name: {out}")
-    if outs["fit"].resolve() == outs["test"].resolve():
-        raise DatasetError("the fit manifest and the test manifest need two different names")
+    if len({out.resolve() for out in outs.values()}) != len(outs):
+        raise DatasetError("each group needs its own manifest name")
 
     writers = sorted({i["writer_id"] for i in source.items})
     can_fit, can_test = _writers_for(source, "calibrate"), _writers_for(source, "publish")
@@ -476,36 +491,62 @@ def split_manifest(path, seed: int, test_share: float = 0.5, fit_out=None, test_
     if len(groups["test"]) != target:
         share_note = (f"Consent placed the writers so that the test group has {len(groups['test'])} writer(s), "
                       f"not the {target} that the share asks for (fit group: {len(groups['fit'])}).")
+    purposes = dict(SPLIT_GROUPS)
+    method = SPLIT_METHOD
+    if train_share > 0:
+        purposes[TRAIN_GROUP] = TRAIN_GROUP
+        method = SPLIT_METHOD + TRAIN_METHOD
+        can_train = _writers_for(source, TRAIN_GROUP)
+        forced[TRAIN_GROUP] = [w for w in left_out if w in can_train]
+        left_out = [w for w in left_out if w not in can_train]
+        movable = sorted((w for w in groups["fit"] if w in can_train),
+                         key=lambda w: _split_key(seed, f"train:{w}"))
+        train_target = math.floor(train_share * (len(writers) - len(left_out)))
+        moved = movable[:min(max(train_target - len(forced[TRAIN_GROUP]), 0), len(movable))]
+        groups = {TRAIN_GROUP: sorted(forced[TRAIN_GROUP] + moved),
+                  "fit": [w for w in groups["fit"] if w not in moved], "test": groups["test"]}
+        if not groups[TRAIN_GROUP] or not groups["fit"]:
+            raise DatasetError(f"the split needs writers in each group: {len(groups[TRAIN_GROUP])} to train, "
+                               f"{len(groups['fit'])} for fit, {len(groups['test'])} for test")
+        if len(groups[TRAIN_GROUP]) != train_target:
+            note = (f"Consent placed the writers so that the train group has {len(groups[TRAIN_GROUP])} writer(s), "
+                    f"not the {train_target} that the train share asks for.")
+            share_note = f"{share_note} {note}" if share_note else note
 
     group_of = {w: g for g, ws in groups.items() for w in ws}
     kept = {g: [i for i in source.items if group_of.get(i["writer_id"]) == g] for g in groups}
     people = {g: set(groups[g]) | {i["forger_id"] for i in kept[g] if i.get("forger_id")} for g in groups}
-    both = sorted(people["fit"] & people["test"])
+    both = sorted(p for p in set().union(*people.values()) if sum(p in ps for ps in people.values()) > 1)
     lic = source.data["license"]["class"]
     summary = {"source": str(source.path), "source_manifest_sha256": source.manifest_sha256, "seed": seed,
-               "test_share": test_share, "method": SPLIT_METHOD, "forced": forced, "left_out": left_out,
+               "test_share": test_share, "method": method, "forced": forced, "left_out": left_out,
                "share_note": share_note, "people_in_both_groups": both, "license_class": lic,
-               "license_allows": {p: p in LICENSE_USES[lic] for p in SPLIT_GROUPS.values()}}
+               "license_allows": {p: p in LICENSE_USES[lic] for p in purposes.values()}}
+    if train_share > 0:
+        summary["train_share"] = train_share
     for g in groups:
-        summary[g] = {"path": str(outs[g]), "purpose": SPLIT_GROUPS[g], "writers": groups[g], "items": len(kept[g])}
+        summary[g] = {"path": str(outs[g]), "purpose": purposes[g], "writers": groups[g], "items": len(kept[g])}
     if dry_run:
         return summary
     datas = {}
-    for g, other in (("fit", "test"), ("test", "fit")):
+    for g in groups:
         named = {i.get(k) for i in kept[g] for k in ("consent_id", "forger_consent_id")} - {None}
+        record = {"group": g, "purpose": purposes[g], "seed": seed, "test_share": test_share,
+                  "method": method, "source_manifest_sha256": source.manifest_sha256,
+                  "writers": groups[g], "other_group_writers": sum(len(ws) for o, ws in groups.items() if o != g),
+                  "left_out": left_out, "share_note": share_note, "people_in_both_groups": both}
+        if train_share > 0:
+            record["train_share"] = train_share
         data = {**source.data, "items": kept[g],
                 "title": f"{source.data['title']} ({g} group, split seed {seed})",
                 "consent": {**source.data["consent"],
                             "records": [r for r in source.data["consent"]["records"] if r["consent_id"] in named]},
-                "split": {"group": g, "purpose": SPLIT_GROUPS[g], "seed": seed, "test_share": test_share,
-                          "method": SPLIT_METHOD, "source_manifest_sha256": source.manifest_sha256,
-                          "writers": groups[g], "other_group_writers": len(groups[other]),
-                          "left_out": left_out, "share_note": share_note, "people_in_both_groups": both}}
+                "split": record}
         check_manifest(data)
         datas[g] = data
     written: list[Path] = []
     try:
-        for g in ("fit", "test"):
+        for g in groups:
             outs[g].touch(exist_ok=False)          # claims the name; refuses a file that appeared meanwhile
             written.append(outs[g])
             save_manifest(datas[g], outs[g])

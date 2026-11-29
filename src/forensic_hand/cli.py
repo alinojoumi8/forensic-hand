@@ -205,15 +205,23 @@ def cmd_dataset_split(args) -> int:
     from .datasets import split_manifest
 
     done = split_manifest(args.manifest, seed=args.seed, test_share=args.test_share, fit_out=args.fit_out,
-                          test_out=args.test_out, dry_run=args.dry_run)
-    _say(f"Split with seed {done['seed']}, test share {done['test_share']}. "
-         "Order: the SHA-256 of '<seed>:<writer id>', so anyone can repeat it.")
-    for group, label in (("fit", "Fit group (to calibrate)"), ("test", "Test group (to publish)")):
+                          test_out=args.test_out, dry_run=args.dry_run, train_share=args.train_share,
+                          train_out=args.train_out)
+    train = "train" in done
+    _say(f"Split with seed {done['seed']}, test share {done['test_share']}"
+         + (f", train share {done['train_share']}" if train else "")
+         + ". Order: the SHA-256 of '<seed>:<writer id>'" + (" ('<seed>:train:<writer id>' for train)" if train else "")
+         + ", so anyone can repeat it.")
+    labels = ([("train", "Train group (to train)")] if train else []) + [
+        ("fit", "Fit group (to calibrate)"), ("test", "Test group (to publish)")]
+    for group, label in labels:
         part = done[group]
         _say(f"{label}: {len(part['writers'])} writer(s), {part['items']} item(s) -> {part['path']}")
     if done["forced"]["fit"] or done["forced"]["test"]:
         _say(f"Placed by consent: {len(done['forced']['fit'])} writer(s) may only calibrate, "
              f"{len(done['forced']['test'])} may only publish.")
+    if train and done["forced"]["train"]:
+        _say(f"Placed by consent: {len(done['forced']['train'])} writer(s) may only train.")
     if done["share_note"]:
         _say(done["share_note"])
     if done["left_out"]:
@@ -224,13 +232,15 @@ def cmd_dataset_split(args) -> int:
              "a forger who imitated writers of both groups): " + ", ".join(done["people_in_both_groups"][:10])
              + ". The test is then not fully apart from the calibration.")
     if not all(done["license_allows"].values()):
-        _say(f"The licence ({done['license_class']}) does not allow calibrate and publish: "
-             "use these groups for internal benchmarks only.")
+        refused = ", ".join(p for p, ok in done["license_allows"].items() if not ok)
+        _say(f"The licence ({done['license_class']}) does not allow: {refused}. "
+             "Use these groups only for what it allows.")
     if args.dry_run:
         _say("Dry run: nothing was written.")
     else:
-        _say("Next: calibrate on the fit group. Write and stamp the pass marks (prereg, stamp-file) "
-             "before you open the test group.")
+        _say(("Next: train on the train group, then calibrate on the fit group. " if train else
+              "Next: calibrate on the fit group. ")
+             + "Write and stamp the pass marks (prereg, stamp-file) before you open the test group.")
     return 0
 
 
@@ -542,6 +552,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="share of the writers in the test group (default: %(default)s)")
     q.add_argument("--fit-out", help="fit manifest, beside the source (default: <name>-fit.json)")
     q.add_argument("--test-out", help="test manifest, beside the source (default: <name>-test.json)")
+    q.add_argument("--train-share", type=float, default=0.0,
+                   help="share of the writers in a third group, to train, taken from the fit side; the test "
+                        "group stays the same (default: %(default)s, no train group)")
+    q.add_argument("--train-out", help="train manifest, beside the source (default: <name>-train.json)")
     q.add_argument("--dry-run", action="store_true", help="show the groups; write nothing")
     q.set_defaults(func=cmd_dataset_split)
 
