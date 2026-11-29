@@ -346,6 +346,11 @@ def lr_task(sets, cfg: dict, calibration: dict) -> dict:
     value = metrics.cllr(same, diff)
     minimum = metrics.cllr_min([r[3] for r in rows if r[1] == 1], [r[3] for r in rows if r[1] == 0])
     writers = sorted({r[0] for r in rows})
+    # Everyone whose signature took part: the known writers and the writers of the questioned signatures (in
+    # other-writer pairs these are other people). An overlap with the calibration or the weights is checked on
+    # them all (CodeRabbit review 23).
+    item_writer = {f"{mi}:{i['item_id']}": i["writer_id"] for mi, (_, items) in enumerate(sets) for i in items}
+    people = set(writers) | {item_writer[r[4]] for r in rows}
     # Distinct signatures, not scans: one forgery scanned in three conditions counts once.
     hd_per_writer = {w: len({r[4] for r in rows if r[0] == w and r[1] == 0}) for w in writers}
     return {
@@ -354,8 +359,8 @@ def lr_task(sets, cfg: dict, calibration: dict) -> dict:
         "writers": len(writers),
         "hd_pairs_min_per_writer": min(hd_per_writer.values()),
         "forgers": _forgers(sets, {r[4] for r in rows if r[1] == 0}) if prop == "skilled-forgery" else None,
-        "writers_overlap": sorted(set(writers) & set(calibration["data"]["writers"])),
-        "weights_writers_overlap": sorted(set(writers) & set((cfg.get("writer_weights") or {}).get("writers", []))),
+        "writers_overlap": sorted(people & set(calibration["data"]["writers"])),
+        "weights_writers_overlap": sorted(people & set((cfg.get("writer_weights") or {}).get("writers", []))),
         "cllr": _r(value), "cllr_min": _r(minimum), "cllr_cal": _r(value - minimum),
         "cllr_ci95": [_r(v) for v in metrics.bootstrap(rows, boot_cllr)],
         "misleading": misleading,

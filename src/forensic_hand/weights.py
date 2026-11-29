@@ -129,7 +129,8 @@ def train(manifest_paths, propositions: str, config: dict | None = None, strata=
         left = "; ".join(f"{k}: {v}" for k, v in sorted(excluded.items())) or "none"
         raise WeightsError(
             f"too few comparisons to train: {len(same)} same-writer and {len(diff)} {propositions} pairs from "
-            f"{len(writers)} writer(s); at least {cal.MIN_PAIRS} of each and {cal.MIN_WRITERS} writers are needed "
+            f"{len(known_writers)} known writer(s); at least {cal.MIN_PAIRS} of each and {cal.MIN_WRITERS} known "
+            "writers are needed "
             f"(items left out: {left})")
     same_x = np.array([c[0] for c in same], dtype=np.float64)
     diff_x = np.array([c[0] for c in diff], dtype=np.float64)
