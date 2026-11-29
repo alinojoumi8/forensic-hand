@@ -166,10 +166,34 @@ def test_a_weights_file_is_never_replaced_and_a_changed_one_is_refused(tmp_path,
     with pytest.raises(wt.WeightsError, match="exists"):
         wt.save_weights(body, path)
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["weights"]["slant"], data["weights"]["loops"] = data["weights"]["loops"], data["weights"]["slant"]
+    # CodeRabbit review 22: a swap of two equal weights changes nothing; move weight from the largest instead.
+    largest = max(data["weights"], key=data["weights"].get)
+    smallest = min(data["weights"], key=data["weights"].get)
+    data["weights"][largest] -= 0.01
+    data["weights"][smallest] += 0.01
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(wt.WeightsError, match="changed"):
         wt.load_weights(path)
+
+
+def test_a_writer_whose_signature_was_only_a_questioned_one_is_recorded(tmp_path):
+    # CodeRabbit review 22: in other-writer pairs the questioned signature is of another writer. A writer with
+    # too few clear signatures to be a known writer can still give such a questioned signature, and a later test
+    # on that writer must then be reported as a test on a writer who trained the weights.
+    from PIL import Image
+
+    from forensic_hand.datasets import new_manifest, save_manifest
+
+    synth.generate_dataset(tmp_path, writers=4, genuine=4, forgeries=1, seed=76, strata=("clean",))
+    path = tmp_path / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    blank = Image.new("L", (200, 100), 255)
+    for name in ("w004-g2", "w004-g3", "w004-g4"):          # w004 keeps one clear signature: w004-g1
+        blank.save(tmp_path / f"images/{name}.png")
+    items = [{k: v for k, v in i.items() if k not in ("sha256", "size")} for i in data["items"]]
+    save_manifest(new_manifest(data["title"], "own", data["license"]["name"], items, tmp_path, synthetic=True), path)
+    body = wt.train([path], "other-writer", config=CFG)
+    assert "w004" in body["data"]["writers"] and "w004" in wt.setting(body)["writers"]
 
 
 # ---------------------------------------------------------------- weights in a calibration and a test
