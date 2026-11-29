@@ -176,24 +176,36 @@ def test_a_weights_file_is_never_replaced_and_a_changed_one_is_refused(tmp_path,
         wt.load_weights(path)
 
 
-def test_a_writer_whose_signature_was_only_a_questioned_one_is_recorded(tmp_path):
-    # CodeRabbit review 22: in other-writer pairs the questioned signature is of another writer. A writer with
-    # too few clear signatures to be a known writer can still give such a questioned signature, and a later test
-    # on that writer must then be reported as a test on a writer who trained the weights.
+def _one_clear_signature(folder, seed, writers=4, last="w004"):
+    """A synthetic set in which the last writer keeps one clear signature: too few to be a known writer, but in
+    other-writer pairs that signature is still the questioned one against the writer before."""
     from PIL import Image
 
     from forensic_hand.datasets import new_manifest, save_manifest
 
-    synth.generate_dataset(tmp_path, writers=4, genuine=4, forgeries=1, seed=76, strata=("clean",))
-    path = tmp_path / "manifest.json"
+    synth.generate_dataset(folder, writers=writers, genuine=4, forgeries=1, seed=seed, strata=("clean",))
+    path = folder / "manifest.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     blank = Image.new("L", (200, 100), 255)
-    for name in ("w004-g2", "w004-g3", "w004-g4"):          # w004 keeps one clear signature: w004-g1
-        blank.save(tmp_path / f"images/{name}.png")
+    for n in (2, 3, 4):                                       # the last writer keeps <last>-g1
+        blank.save(folder / f"images/{last}-g{n}.png")
     items = [{k: v for k, v in i.items() if k not in ("sha256", "size")} for i in data["items"]]
-    save_manifest(new_manifest(data["title"], "own", data["license"]["name"], items, tmp_path, synthetic=True), path)
-    body = wt.train([path], "other-writer", config=CFG)
+    save_manifest(new_manifest(data["title"], "own", data["license"]["name"], items, folder, synthetic=True), path)
+    return path
+
+
+def test_a_writer_whose_signature_was_only_a_questioned_one_is_recorded(tmp_path):
+    # CodeRabbit review 22: in other-writer pairs the questioned signature is of another writer. A writer with
+    # too few clear signatures to be a known writer can still give such a questioned signature, and a later test
+    # on that writer must then be reported as a test on a writer who trained the weights.
+    body = wt.train([_one_clear_signature(tmp_path, 76)], "other-writer", config=CFG)
     assert "w004" in body["data"]["writers"] and "w004" in wt.setting(body)["writers"]
+
+
+def test_too_few_known_writers_are_counted_as_known_writers(tmp_path):
+    # CodeRabbit review 23: the refusal counts the known writers, not the writers of questioned signatures too.
+    with pytest.raises(wt.WeightsError, match="from 1 known writer"):
+        wt.train([_one_clear_signature(tmp_path, 77, writers=2, last="w002")], "other-writer", config=CFG)
 
 
 # ---------------------------------------------------------------- weights in a calibration and a test
@@ -216,6 +228,17 @@ def test_demo_weights_make_a_demo_calibration_even_on_real_data(tmp_path, sets, 
     calibration = cal.calibrate([_as_real(tmp_path / "manifest.json")], "skilled-forgery",
                                 config={**CFG, "writer_weights": wt.setting(body)})
     assert calibration["status"] == "demo"
+
+
+def test_a_test_writer_who_gave_only_a_questioned_signature_is_reported(tmp_path, sets):
+    # CodeRabbit review 23: in an other-writer test, the writer of a questioned signature takes part too.
+    learned = {"weights": {n: 1 / len(NAMES) for n in NAMES}, "results_sha256": "0" * 64, "status": "demo",
+               "writers": ["w004"]}
+    cfg = {**CFG, "writer_weights": learned}
+    calibration = cal.calibrate([sets["fit"]], "other-writer", config=cfg)
+    test = _one_clear_signature(tmp_path, 78)
+    lr = run_validation([test], config=cfg, calibration=calibration, tasks=["writer-score"])["tasks"]["lr"]
+    assert lr["weights_writers_overlap"] == ["w004"]
 
 
 def test_the_test_reports_writers_who_also_trained_the_weights(sets, body):
