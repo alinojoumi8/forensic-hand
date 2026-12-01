@@ -8,7 +8,7 @@ from importlib import metadata
 from pathlib import PurePath
 
 from . import TOOL_NAME, __version__
-from .config import DEFAULTS, config_sha256
+from .config import DEFAULTS, clean_config, config_sha256
 from .findings import finding
 from .pdf_audit import audit_pdf
 from .quality import analyse_image_file
@@ -31,13 +31,14 @@ def environment(cfg: dict) -> dict:
         packages["qpdf"] = str(pikepdf.__libqpdf_version__)
     except Exception:  # noqa: BLE001
         packages["qpdf"] = None
+    safe_cfg = clean_config(cfg)
     return {
         "tool": {"name": TOOL_NAME, "version": __version__},
         "python": platform.python_version(),
         "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
         "packages": packages,
-        "config": cfg,
-        "config_sha256": config_sha256(cfg),
+        "config": safe_cfg,
+        "config_sha256": config_sha256(safe_cfg),
     }
 
 

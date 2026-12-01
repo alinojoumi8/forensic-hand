@@ -393,11 +393,13 @@ def add_release(case, raw: bytes) -> dict:
         except (StoreError, OSError) as exc:
             raise CaseError(f"the release file could not be stored: {exc}") from exc
         calibration = bundle["calibration"]
+        dino_spec = (calibration.get("score_settings") or {}).get("dino")
         data = {"release_id": f"R{len(state['releases']) + 1}", "file": stored["file"], "sha256": stored["sha256"],
                 "size": stored["size"], "calibration_sha256": calibration["results_sha256"],
                 "propositions": calibration["propositions"]["id"], "conditions": calibration["conditions"],
                 "criteria_stamp": facts["criteria_stamp"]["gen_time"],
-                "dossier_stamp": facts["dossier_stamp"]["gen_time"], "summary": facts["summary"]}
+                "dossier_stamp": facts["dossier_stamp"]["gen_time"], "summary": facts["summary"],
+                **({"dino": dino_spec} if dino_spec is not None else {})}
         return _record(case, "release.added", data, stored)
 
 
@@ -406,9 +408,22 @@ def score_status(case) -> dict:
     if not state["releases"]:
         return {"locked": True, "reason": LOCKED, "release_id": None, "known_count": None, "conditions": None}
     rel = state["releases"][-1]
+    dino_spec = rel.get("dino")
+    if isinstance(dino_spec, dict):
+        scorer_info = {
+            "engine": "dino_maxsim",
+            "profile": dino_spec.get("profile"),
+            "backbone": dino_spec.get("backbone"),
+            "mode": dino_spec.get("mode"),
+            "aggregation": dino_spec.get("aggregation"),
+        }
+        available = importlib.util.find_spec("torch") is not None
+    else:
+        scorer_info = {"engine": "writer"}
+        available = True
     return {"locked": False, "reason": None, "release_id": rel["release_id"],
             "known_count": rel["conditions"]["known_count"], "conditions": rel["conditions"],
-            "propositions": rel["propositions"]}
+            "propositions": rel["propositions"], "scorer": scorer_info, "available": available}
 
 
 def _condition_problems(state, crops: dict, cond: dict) -> list[str]:
@@ -439,9 +454,20 @@ def _condition_problems(state, crops: dict, cond: dict) -> list[str]:
     return problems
 
 
-def run_score(case, questioned, known, release_id=None, config: dict | None = None) -> dict:
+def run_score(
+    case,
+    questioned,
+    known,
+    release_id=None,
+    config: dict | None = None,
+    *,
+    scorer: dino_maxsim.DinoScorer | None = None,
+    device: str = "auto",
+    weights_dir=None,
+    before_score=None,
+) -> dict:
     """The LR of a questioned crop against known crops, with a release that is checked again now."""
-    cfg = config or DEFAULTS
+    cfg = dict(config or DEFAULTS)
     state = case.state()
     if not state["releases"]:
         raise CaseError(f"the score is locked: {LOCKED}")
@@ -459,6 +485,9 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
     learned = calibration["score_settings"].get("writer_weights")
     if learned is not None and cfg.get("writer_weights") is None:
         cfg = {**cfg, "writer_weights": learned}   # the release names the weights; check_settings compares the rest
+    dino_spec = calibration["score_settings"].get("dino")
+    if dino_spec is not None and cfg.get("dino") is None:
+        cfg = {**cfg, "dino": dino_spec}
     try:
         calibrate.check_settings(calibration, cfg)
     except calibrate.CalibrationError as exc:
@@ -484,19 +513,124 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
             if _overlap(crops[a], crops[b]):
                 raise CaseError(f"{a} and {b} share the same area of a page")
     problems = _condition_problems(state, crops, cond)
-    feats = {}
-    for cid, crop in crops.items():
-        feats[cid] = writer.features(crop_image(case, crop), cfg)
-        if feats[cid] is None:
-            problems.append(f"{cid} has no clear ink")
-        elif feats[cid]["ink_separation"].get("inks") == 2 and not {"stamp", "stamp-same"} & set(cond["strata"]):
-            problems.append(f"{cid} holds a second ink (a stamp); the calibration was not tested with stamps")
-    if problems:
-        raise CaseError("no score: the case is outside what the test of this calibration covered:\n- "
-                        + "\n- ".join(problems))
-    result = writer.compare(feats[questioned], [feats[c] for c in known], k,
-                            learned["weights"] if learned is not None else None)
-    lr = calibrate.apply(calibration, result["score"], cfg)
+
+    if dino_spec is None:
+        feats = {}
+        for cid, crop in crops.items():
+            feats[cid] = writer.features(crop_image(case, crop), cfg)
+            if feats[cid] is None:
+                problems.append(f"{cid} has no clear ink")
+            elif feats[cid]["ink_separation"].get("inks") == 2 and not {"stamp", "stamp-same"} & set(cond["strata"]):
+                problems.append(f"{cid} holds a second ink (a stamp); the calibration was not tested with stamps")
+        if problems:
+            raise CaseError("no score: the case is outside what the test of this calibration covered:\n- "
+                            + "\n- ".join(problems))
+        result = writer.compare(feats[questioned], [feats[c] for c in known], k,
+                                learned["weights"] if learned is not None else None)
+        raw_score = result["score"]
+        groups = result["groups"]
+        dino_record = None
+    else:
+        # Enforce aggregate decoded-image byte budget before decoding stored crops.
+        est_retained = 0
+        for cid in ids:
+            c = crops[cid]
+            c_bytes = dino_maxsim.estimate_decoded_bytes(c.get("width", 0), c.get("height", 0), c.get("mode"))
+            if est_retained + 2 * c_bytes > DINO_MAX_DECODED_BYTES:
+                limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)
+                raise CaseError(
+                    f"selected crops exceed the {limit_mb} MiB decoded-image budget at {cid}; "
+                    "use tighter signature crops or fewer references at once"
+                )
+            est_retained += c_bytes
+
+        prof = dino_maxsim.get_profile(dino_spec["profile"])
+        bw = dino_spec["blend_weights"]
+        actual_retained = 0
+        loaded_imgs: dict[str, Image.Image] = {}
+        feats = {}
+        for cid in ids:
+            remaining = DINO_MAX_DECODED_BYTES - actual_retained
+            im = crop_image(case, crops[cid], max_decoded_bytes=remaining)
+            im_bytes = dino_maxsim.estimate_decoded_bytes(im.width, im.height, im.mode)
+            if actual_retained + 2 * im_bytes > DINO_MAX_DECODED_BYTES:
+                limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)
+                raise CaseError(
+                    f"selected crops exceed the {limit_mb} MiB decoded-image budget at {cid}; "
+                    "use tighter signature crops or fewer references at once"
+                )
+            actual_retained += im_bytes
+            loaded_imgs[cid] = im
+            feats[cid] = writer.features(im, cfg)
+            arr = dino_maxsim.prep_otsu(im, height=prof.height, width=prof.width)
+            if float(dino_maxsim.patch_ink_density(arr).max()) <= 0.0:
+                problems.append(f"{cid} has no clear ink")
+            elif bw["handcrafted"] > 0.0 and feats[cid] is None:
+                problems.append(f"{cid} has no clear ink for handcrafted measures")
+            elif bw["line_quality"] > 0.0 and dino_maxsim.line_quality.features(im) is None:
+                problems.append(f"{cid} has no clear ink for line-quality measures")
+            elif (
+                feats[cid] is not None
+                and feats[cid]["ink_separation"].get("inks") == 2
+                and not {"stamp", "stamp-same"} & set(cond["strata"])
+            ):
+                problems.append(f"{cid} holds a second ink (a stamp); the calibration was not tested with stamps")
+        if problems:
+            raise CaseError("no score: the case is outside what the test of this calibration covered:\n- "
+                            + "\n- ".join(problems))
+
+        if before_score is not None:
+            before_score()
+
+        active_scorer = scorer
+        if active_scorer is None:
+            active_scorer = dino_maxsim.DinoScorer(
+                profile=dino_spec["profile"],
+                device=device,
+                weights_dir=weights_dir,
+                local_only=True,
+            )
+        elif active_scorer.profile.name != dino_spec["profile"]:
+            raise CaseError(
+                f"scorer profile mismatch: expected '{dino_spec['profile']}' but got '{active_scorer.profile.name}'"
+            )
+
+        try:
+            dino_res = dino_maxsim.compare_images(
+                loaded_imgs[questioned],
+                [loaded_imgs[c] for c in known],
+                scorer=active_scorer,
+                mode=dino_spec["mode"],
+                cfg=cfg,
+                min_known=k,
+                nn_weight=bw["neural"],
+                hand_weight=bw["handcrafted"],
+                lq_weight=bw["line_quality"],
+                layer_weights=dino_spec["layer_weights"],
+                hand_weights=learned["weights"] if learned is not None else None,
+                aggregation=dino_spec["aggregation"],
+            )
+            dino_maxsim.verify_artifact_matches_settings(dino_res.get("artifact"), dino_spec)
+        except dino_maxsim.DinoError as exc:
+            raise CaseError(str(exc)) from exc
+        if dino_res["mode"] == "neural-only-fallback" or dino_res["weights"] != bw:
+            raise CaseError("no score: non-neural components required by the calibrated DINOv2 blend could not be computed")
+        raw_score = dino_res["score"]
+        groups = (dino_res["handcrafted"] or {}).get("groups", {})
+        dino_record = {
+            "profile": dino_res["profile"],
+            "backbone": dino_res["backbone"],
+            "mode": dino_res["mode"],
+            "aggregation": dino_res["aggregation"],
+            "weights": dino_res["weights"],
+            "device": dino_res["device"],
+            "artifact": dino_res.get("artifact"),
+            "neural_score": dino_res["neural"]["score"],
+            "line_quality_score": (dino_res["line_quality"] or {}).get("score"),
+            "handcrafted_score": (dino_res["handcrafted"] or {}).get("score"),
+        }
+
+    lr = calibrate.apply(calibration, raw_score, cfg)
     model = calibration["model"]
     with case.ledger.lock():
         state = case.state()
@@ -505,7 +639,8 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
             "release_id": rel["release_id"], "release_sha256": rel["sha256"],
             "calibration_sha256": calibration["results_sha256"], "propositions": calibration["propositions"],
             "feature_version": writer.FEATURE_VERSION, "score_settings": calibration["score_settings"],
-            "features": feats, "score": result["score"], "groups": result["groups"],
+            "features": feats, "score": raw_score, "groups": groups,
+            **({"dino": dino_record} if dino_record is not None else {}),
             "model": {name: model[name] for name in ("a", "b", "lower", "upper")},
             "log10_lr": lr["log10_lr"], "unbounded": lr["unbounded"], "bounded": lr["bounded"],
             "lr_text": calibrate.lr_text(lr["log10_lr"]), "verbal": calibrate.verbal(lr["log10_lr"]),

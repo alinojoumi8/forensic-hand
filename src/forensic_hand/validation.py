@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 
-from . import TOOL_NAME, __version__, clones, metrics, writer
+from . import TOOL_NAME, __version__, clones, dino_maxsim, line_quality, metrics, writer
 from .checks import environment
 from .config import DEFAULTS
 from .datasets import DatasetError, load_manifest, require_use, usable_items, verify
@@ -199,8 +199,162 @@ def _score_rows(scores: dict) -> dict:
     return row
 
 
+def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
+    """Batched strictly-offline DINOv2 MaxSim (+ optional line-quality + handcrafted) comparisons per stratum."""
+    dino_spec = dino_maxsim.validate_stage4_settings(cfg["dino"])
+    k = int(cfg["score_min_known"])
+    if k < 2:
+        raise dino_maxsim.DinoError(f"min_known must be 2 or more (got {k})")
+    learned = cfg.get("writer_weights")
+    hand_weights = learned["weights"] if learned is not None else None
+    bw = dino_spec["blend_weights"]
+    w_nn, w_h, w_lq = float(bw["neural"]), float(bw["handcrafted"]), float(bw["line_quality"])
+    mode = dino_spec["mode"]
+    agg = dino_spec["aggregation"]
+    lw = dino_spec["layer_weights"]
+    prof = dino_maxsim.get_profile(dino_spec["profile"])
+
+    # 1. Collect all participating comparison plans and unique items so each image is decoded ONCE.
+    plans: list[tuple[int, object, dict, dict, dict, list[str], list[str]]] = []
+    unique_items: dict[str, tuple[object, dict]] = {}
+    for mi, (manifest, items) in enumerate(sets):
+        clean = sorted((i for i in items if i["stratum"] == "clean"), key=lambda i: i["item_id"])
+        genuine: dict[str, list[dict]] = {}
+        forged: dict[str, list[dict]] = {}
+        for item in clean:
+            if item["kind"] == "genuine":
+                genuine.setdefault(item["writer_id"], []).append(item)
+            elif item["kind"] == "forgery-skilled":
+                forged.setdefault(item["writer_id"], []).append(item)
+        origin = origins(items)
+        questioned = {(origin[i["item_id"]], i["stratum"]): i for i in items
+                      if i["kind"] in ("genuine", "forgery-skilled")}
+        strata = sorted({i["stratum"] for i in items})
+        writers = sorted(w for w, g in genuine.items() if len(g) >= k + 1)
+        if not writers:
+            continue
+        plans.append((mi, manifest, genuine, forged, questioned, strata, writers))
+        for wi, w in enumerate(writers):
+            gen = genuine[w]
+            for x in gen:
+                unique_items.setdefault(x["sha256"], (manifest, x))
+            sources = list(gen) + list(forged.get(w, []))
+            if len(writers) > 1:
+                sources.extend(genuine[writers[(wi + 1) % len(writers)]])
+            for src in sources:
+                for s in strata:
+                    q = questioned.get((src["item_id"], s))
+                    if q is not None:
+                        unique_items.setdefault(q["sha256"], (manifest, q))
+
+    if not unique_items:
+        return {}
+
+    # 2. Run ONE batched strictly-offline feature extraction pass (bounded 16-image chunks).
+    scorer = cfg.get("dino_scorer")
+    if scorer is None:
+        scorer = dino_maxsim.DinoScorer(
+            profile=dino_spec["profile"],
+            device=cfg.get("dino_device", "auto"),
+            weights_dir=cfg.get("dino_weights_dir"),
+            local_only=True,
+        )
+    elif scorer.profile.name != dino_spec["profile"]:
+        raise dino_maxsim.DinoError(
+            f"scorer profile mismatch: expected '{dino_spec['profile']}' but got '{scorer.profile.name}'"
+        )
+
+    nn_cache: dict[str, dict | None] = {}
+    lq_cache: dict[str, dict | None] = {}
+    hand_cache: dict[str, dict | None] = {}
+    ordered_keys = list(unique_items.keys())
+    verified_artifact = False
+    chunk_size = 16
+    for start in range(0, len(ordered_keys), chunk_size):
+        chunk_shas = ordered_keys[start:start + chunk_size]
+        batch_shas: list[str] = []
+        batch_imgs: list[Image.Image] = []
+        for sha in chunk_shas:
+            manifest, item = unique_items[sha]
+            im = _open(manifest, item)
+            if w_h > 0.0:
+                hand_cache[sha] = writer.features(im, cfg)
+            if w_lq > 0.0:
+                lq_cache[sha] = line_quality.features(im)
+            # Pre-check ink presence so a blank dataset item maps cleanly to None.
+            arr = dino_maxsim.prep_otsu(im, height=prof.height, width=prof.width)
+            if float(dino_maxsim.patch_ink_density(arr).max()) > 0.0:
+                batch_shas.append(sha)
+                batch_imgs.append(im)
+            else:
+                nn_cache[sha] = None
+        if batch_imgs:
+            recs = scorer.features_batch(batch_imgs, batch_size=chunk_size)
+            if not verified_artifact:
+                dino_maxsim.verify_artifact_matches_settings(getattr(scorer, "artifact_info", None), dino_spec)
+                verified_artifact = True
+            for sha, rec in zip(batch_shas, recs, strict=True):
+                nn_cache[sha] = rec
+
+    # 3. Score every comparison using the exact locked Stage 4 DINOv2 settings.
+    def score_pair(q_sha: str, k_shas: list[str]) -> float | None:
+        q_nn = nn_cache.get(q_sha)
+        k_nns = [nn_cache.get(s) for s in k_shas if nn_cache.get(s) is not None]
+        if q_nn is None or len(k_nns) < k:
+            return None
+        nn_res = dino_maxsim.compare(q_nn, k_nns, min_known=k, layer_weights=lw, aggregation=agg)
+        if mode == "neural":
+            return nn_res["score"]
+        hand_score = None
+        if w_h > 0.0:
+            q_h = hand_cache.get(q_sha)
+            k_hs = [hand_cache.get(s) for s in k_shas if hand_cache.get(s) is not None]
+            if q_h is not None and len(k_hs) >= k:
+                try:
+                    hand_score = writer.compare(q_h, k_hs, k, hand_weights)["score"]
+                except writer.ScoreError:
+                    hand_score = None
+        lq_score = None
+        if w_lq > 0.0:
+            q_lq = lq_cache.get(q_sha)
+            k_lqs = [lq_cache.get(s) for s in k_shas if lq_cache.get(s) is not None]
+            if q_lq is not None and len(k_lqs) >= k:
+                try:
+                    lq_score = line_quality.compare(q_lq, k_lqs, min_known=k)["score"]
+                except line_quality.LineQualityError:
+                    lq_score = None
+        if (w_h > 0.0 and hand_score is None) or (w_lq > 0.0 and lq_score is None):
+            return None
+        blended, _, _ = dino_maxsim.blend_v2_scores(
+            nn_res["score"], hand_score, lq_score, nn_weight=w_nn, hand_weight=w_h, lq_weight=w_lq
+        )
+        return blended
+
+    out: dict[str, dict[str, list]] = {}
+    for mi, _manifest, genuine, forged, questioned, strata, writers in plans:
+        for wi, w in enumerate(writers):
+            gen = genuine[w]
+            base_shas = [g["sha256"] for g in gen[:k]]
+
+            def add(kind, source, known_shas, w=w, questioned=questioned, strata=strata, mi=mi):
+                for s in strata:
+                    q = questioned.get((source["item_id"], s))
+                    if q is not None:
+                        bucket = out.setdefault(s, {"positives": [], **{t: [] for t in SCORE_NEGATIVES}})
+                        bucket[kind].append((score_pair(q["sha256"], known_shas), w, f"{mi}:{source['item_id']}"))
+
+            for g in gen:
+                add("positives", g, [x["sha256"] for x in gen if x is not g][:k])
+            for f in forged.get(w, []):
+                add("skilled-forgery", f, base_shas)
+            if len(writers) > 1:
+                for g in genuine[writers[(wi + 1) % len(writers)]]:
+                    add("other-writer", g, base_shas)
+    return out
+
+
 def score_comparisons(sets, cfg: dict, pick=None) -> dict[str, dict[str, list]]:
-    """Raw writer scores per stratum: genuine (positives), skilled forgeries and other writers.
+    """Raw writer or Stage 4 DINOv2 scores per stratum: genuine (positives), skilled forgeries and other writers.
 
     Each writer with min_known + 1 or more clean genuine signatures takes part. Known set: min_known
     clean genuine signatures of the writer. A genuine signature is scored against min_known of the
@@ -211,6 +365,11 @@ def score_comparisons(sets, cfg: dict, pick=None) -> dict[str, dict[str, list]]:
     signature in several conditions count as one signature. The score uses the learned weights of the config
     (writer_weights), if any. pick, if given, takes another value than the score from each writer.compare result.
     """
+    if cfg.get("dino") is not None:
+        if pick is not None:
+            raise dino_maxsim.DinoError("group-ratio picking (weights training) is only supported for handcrafted writer.py")
+        return _score_comparisons_dino(sets, cfg)
+
     k = int(cfg["score_min_known"])
     learned = cfg.get("writer_weights")
     weights = learned["weights"] if learned is not None else None
@@ -268,6 +427,9 @@ def writer_score_task(sets, cfg: dict) -> dict:
     k = int(cfg["score_min_known"])
     head = {"feature_version": writer.FEATURE_VERSION, "min_known": k,
             "groups": {name: text for name, (_, text) in writer.GROUPS.items()}}
+    dino_cfg = cfg.get("dino")
+    if dino_cfg is not None:
+        head["dino"] = dino_maxsim.validate_stage4_settings(dino_cfg)
     learned = cfg.get("writer_weights")
     if learned is not None:
         head["weights"] = {"results_sha256": learned["results_sha256"], "status": learned["status"],
@@ -278,11 +440,19 @@ def writer_score_task(sets, cfg: dict) -> dict:
                                    f"{k} as known signatures and 1 as the questioned one"}
     plain = {s: {kind: [c[0] for c in v] for kind, v in b.items()} for s, b in per_stratum.items()}
     pooled = {kind: [x for b in plain.values() for x in b[kind]] for kind in ("positives", *SCORE_NEGATIVES)}
+    if dino_cfg is not None:
+        d = head["dino"]
+        bw = d["blend_weights"]
+        method = (f"frozen DINOv2 MaxSim ({d['profile']} / {d['backbone']}, mode={d['mode']}, "
+                  f"agg={d['aggregation']}, layers={d['layer_weights']}, "
+                  f"blend={bw['neural']:.0%}/{bw['line_quality']:.0%}/{bw['handcrafted']:.0%})")
+    else:
+        method = (("minus the weighted sum (learned weights)" if learned is not None else "minus the mean")
+                  + " over the measures of ln((distance to the knowns + floor) / (distance between the knowns "
+                  "+ floor)); 0 = as close as the knowns are to each other")
     return {
         **head,
-        "method": (("minus the weighted sum (learned weights)" if learned is not None else "minus the mean")
-                   + " over the measures of ln((distance to the knowns + floor) / (distance between the knowns "
-                   "+ floor)); 0 = as close as the knowns are to each other"),
+        "method": method,
         "pairs": {"positives": "a genuine signature against other genuine signatures of the same writer",
                   "skilled-forgery": "a skilled forgery against the genuine signatures it imitates",
                   "other-writer": "a genuine signature of another writer against the known writer"},
@@ -314,6 +484,8 @@ def lr_task(sets, cfg: dict, calibration: dict) -> dict:
     head = {"calibration_sha256": calibration["results_sha256"], "status": calibration["status"],
             "propositions": prop, "hp": calibration["propositions"]["hp"], "hd": calibration["propositions"]["hd"],
             "model": calibration["model"], "strata": scores["strata"], "outside_conditions": scores["outside"]}
+    if calibration["score_settings"].get("dino") is not None:
+        head["dino"] = calibration["score_settings"]["dino"]
     if not scores["same"] or not scores["diff"]:
         return {**head, "skipped": "no comparisons of both kinds inside the conditions of the calibration"}
     # Rows: (writer, 1 for the same writer or 0 for Hd, log10 LR, raw score, clean original of the questioned item).
@@ -472,6 +644,16 @@ def run_validation(manifest_paths, purpose: str = "benchmark", config: dict | No
     if unknown or not chosen:
         raise DatasetError(f"unknown or no task(s): {', '.join(unknown) or 'none'}; the tasks are: {', '.join(TASKS)}")
     cfg = dict(config or DEFAULTS)
+    if cfg.get("dino") is not None:
+        dino_spec = dino_maxsim.validate_stage4_settings(cfg["dino"])
+        cfg["dino"] = dino_spec
+        if cfg.get("dino_scorer") is None and "writer-score" in chosen and calibration is not None:
+            cfg["dino_scorer"] = dino_maxsim.DinoScorer(
+                profile=dino_spec["profile"],
+                device=cfg.get("dino_device", "auto"),
+                weights_dir=cfg.get("dino_weights_dir"),
+                local_only=True,
+            )
     sets, described = [], []
     for path in manifest_paths:
         manifest = load_manifest(path)
@@ -652,6 +834,16 @@ def _lr_html(task: dict) -> str:
                  f"Strata: {_e(', '.join(task['strata']) or 'none')}"
                  + (f"; outside the calibration, not measured: {_e(', '.join(task['outside_conditions']))}"
                     if task["outside_conditions"] else "") + ".</p>")
+    if task.get("dino"):
+        d = task["dino"]
+        bw = d["blend_weights"]
+        parts.append(
+            f"<p class='muted'>Scoring engine: Frozen DINOv2 MaxSim ({_e(d['profile'])} / "
+            f"<span class='mono'>{_e(d['backbone'])}</span>, mode={_e(d['mode'])}, agg={_e(d['aggregation'])}, "
+            f"blend={bw['neural']:.0%}/{bw['line_quality']:.0%}/{bw['handcrafted']:.0%}). "
+            f"Checkpoint SHA-256 <span class='mono'>{_e(d['checkpoint_sha256'])}</span>; "
+            f"repo tree SHA-256 <span class='mono'>{_e(d['repo_py_tree_sha256'])}</span>.</p>"
+        )
     if task.get("skipped"):
         parts.append(f"<p>Not measured: {_e(task['skipped'])}.</p>")
         return "".join(parts)

@@ -963,7 +963,15 @@ function scoreDialog() {
     const pick = el("select", { id: "scoreQ" }, ...questioned.map((c) => el("option", { value: c.crop_id, text: `${c.crop_id} (${c.evidence_id})` })));
     const boxes = known.map((c) => el("label", { class: "check" },
       el("input", { type: "checkbox", value: c.crop_id, "data-known": "1" }), ` ${c.crop_id} (${c.evidence_id})`));
-    const go = el("button", { class: "btn primary", type: "button", text: "Compute" });
+    const scorer = status.scorer || { engine: "writer" };
+    const isDinoRelease = scorer.engine === "dino_maxsim";
+    const engineNote = isDinoRelease
+      ? ` Engine: Frozen DINOv2 MaxSim (${scorer.profile} · ${scorer.backbone} · ${scorer.mode}).`
+      : "";
+    const go = el("button", {
+      class: "btn primary", type: "button", text: "Compute",
+      disabled: isDinoRelease && status.available === false,
+    });
     go.onclick = async () => {
       const chosen = [...body.querySelectorAll("input[data-known]:checked")].map((i) => i.value);
       if (!pick.value) return toast("Make a crop of the questioned signature first.", true);
@@ -975,7 +983,10 @@ function scoreDialog() {
       if (done) scoreDialog();
     };
     parts.push(
-      el("p", { class: "muted", text: `Release ${status.release_id}. Tested conditions: ${status.conditions.strata.join(", ")}; ${status.conditions.dpi.join(" to ")} DPI. The release is checked again for each score.` }),
+      el("p", { class: "muted", text: `Release ${status.release_id}. Tested conditions: ${status.conditions.strata.join(", ")}; ${status.conditions.dpi.join(" to ")} DPI.${engineNote} The release is checked again for each score.` }),
+      ...(isDinoRelease && status.available === false
+        ? [el("p", { class: "warn", text: "PyTorch is not installed in this environment. Install forensic-hand[ml] to score with this DINOv2 release." })]
+        : []),
       el("label", { class: "field" }, "Questioned crop ", pick),
       el("p", { text: `Known crops (exactly ${k}):` }), el("div", { class: "group" }, ...boxes), go);
   }

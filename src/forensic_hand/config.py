@@ -61,6 +61,15 @@ DEFAULTS = {
 }
 
 
+RUNTIME_ONLY_KEYS = ("dino_scorer", "dino_device", "dino_weights_dir")
+
+
+def clean_config(config: dict | None = None) -> dict:
+    """Return a JSON-serializable copy of config stripped of runtime-only handles and local paths."""
+    src = config or DEFAULTS
+    return {k: v for k, v in src.items() if k not in RUNTIME_ONLY_KEYS}
+
+
 def config_sha256(config: dict | None = None) -> str:
-    raw = json.dumps(config or DEFAULTS, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(clean_config(config), sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

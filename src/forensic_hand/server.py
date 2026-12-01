@@ -158,7 +158,49 @@ class WorkbenchApp:
             return make_exhibit(case, body.get("title"), panels=body.get("panels"),
                                 kind=body.get("kind", "panels"), overlay=body.get("overlay"))
         if path == "/api/score":
-            return run_score(case, body.get("questioned"), body.get("known"), body.get("release_id"))
+            rel_id = body.get("release_id")
+            st = case.state()
+            rel = None
+            if st["releases"]:
+                wanted = rel_id or st["releases"][-1]["release_id"]
+                rel = next((r for r in st["releases"] if r["release_id"] == wanted), None)
+            dino_spec = rel.get("dino") if isinstance(rel, dict) else None
+            if not isinstance(dino_spec, dict):
+                return run_score(case, body.get("questioned"), body.get("known"), rel_id)
+            profile = dino_spec.get("profile")
+            if not isinstance(profile, str):
+                raise CaseError("release holds an invalid DINOv2 profile")
+            dino_maxsim.get_profile(profile)
+            with self._dino_lock:
+                cached = self._dino_scorers.get(profile)
+                scorer = cached if cached is not None else self._get_dino_scorer(profile, local_only=True)
+                evicted: list[str] = []
+
+                def _prepare_score_switch() -> None:
+                    if cached is not None:
+                        return
+                    if hasattr(scorer, "verify_local_artifacts"):
+                        scorer.verify_local_artifacts()
+                    evicted.extend(self._evict_other_dino_scorers(profile))
+
+                try:
+                    result = run_score(
+                        case,
+                        body.get("questioned"),
+                        body.get("known"),
+                        rel_id,
+                        scorer=scorer,
+                        before_score=_prepare_score_switch,
+                    )
+                except Exception:
+                    if evicted:
+                        if "torch" in sys.modules:
+                            torch_mod = sys.modules["torch"]
+                            if torch_mod is not None and torch_mod.cuda.is_available():
+                                torch_mod.cuda.empty_cache()
+                    raise
+                self._dino_scorers[profile] = scorer
+                return result
         if path == "/api/dino":
             profile = body.get("profile")
             if profile is None:

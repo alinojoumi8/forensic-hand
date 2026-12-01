@@ -118,6 +118,9 @@ def _check_files(files: dict[str, bytes]) -> tuple[list[str], dict]:
     else:
         if lr.get("calibration_sha256") != calibration["results_sha256"]:
             problems.append("the dossier tested another calibration")
+        cal_dino = (calibration.get("score_settings") or {}).get("dino")
+        if lr.get("dino") != cal_dino:
+            problems.append("the dossier did not test the calibration's locked DINOv2 model settings")
         if lr.get("writers_overlap"):
             problems.append(f"{len(lr['writers_overlap'])} writer(s) of the test were also used to calibrate")
         if lr.get("weights_writers_overlap"):

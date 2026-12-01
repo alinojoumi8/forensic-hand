@@ -545,6 +545,9 @@ def _calibration_tie(bundle) -> str | None:
         return "its calibration was changed after it was made (the hash does not match)"
     if any(name != made for name in named):
         return "its stamped pass marks or its stamped test name another calibration"
+    cal_dino = (calibration.get("score_settings") or {}).get("dino")
+    if dossier["tasks"]["lr"].get("dino") != cal_dino:
+        return "its stamped test did not use the calibration's DINOv2 model settings"
     return None
 
 
@@ -589,6 +592,30 @@ def _check_scores(root, entries, problems, notes, unchecked, summary, ca_file, o
             if calibration.get("results_sha256") != data.get("calibration_sha256") or \
                     {k: model.get(k) for k in ("a", "b", "lower", "upper")} != data.get("model"):
                 problems.append(f"score {label}: the calibration in the ledger is not the one in its release file")
+                continue
+            cal_ss = calibration.get("score_settings") or {}
+            if isinstance(cal_ss, dict) and cal_ss.get("dino") is not None:
+                if data.get("score_settings") != cal_ss:
+                    problems.append(f"score {label}: the DINOv2 settings in the ledger do not match its release file")
+                    continue
+                cal_dino = cal_ss["dino"]
+                dino_meta = data.get("dino")
+                artifact = dino_meta.get("artifact") if isinstance(dino_meta, dict) else None
+                if not isinstance(dino_meta, dict) or not isinstance(artifact, dict):
+                    problems.append(
+                        f"score {label}: the ledger is missing DINOv2 provenance for this released calibration"
+                    )
+                    continue
+                if (artifact.get("checkpoint_sha256") != cal_dino.get("checkpoint_sha256")
+                        or artifact.get("repo_py_tree_sha256") != cal_dino.get("repo_py_tree_sha256")
+                        or dino_meta.get("weights") != cal_dino.get("blend_weights")
+                        or dino_meta.get("mode") == "neural-only-fallback"):
+                    problems.append(
+                        f"score {label}: the recorded DINOv2 model/code digests or blend weights do not match its release file"
+                    )
+                    continue
+            elif data.get("dino") is not None:
+                problems.append(f"score {label}: the ledger records DINOv2 provenance for a non-DINOv2 release")
                 continue
             try:
                 raw_lr = float(model["a"]) * float(data["score"]) + float(model["b"])
