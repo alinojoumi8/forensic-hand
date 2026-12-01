@@ -10,7 +10,7 @@ from conftest import save_image
 from test_workbench import signature_image
 
 from forensic_hand.case import Case
-from forensic_hand.server import start_server
+from forensic_hand.server import address, create_server, start_server
 
 
 @pytest.fixture
@@ -52,6 +52,22 @@ def jcall(srv, method, path, body=None, **kw):
 
 def test_the_server_listens_only_on_this_computer(srv):
     assert srv.server_address[0] == "127.0.0.1"
+
+
+def test_only_loopback_or_container_wildcard_bind_hosts_are_allowed(tmp_path):
+    case = Case.create(tmp_path / "host-case", title="Host test")
+    with pytest.raises(ValueError):
+        create_server(case.path, port=0, host="192.168.1.5")
+    server, _thread = start_server(case.path, port=0, host="0.0.0.0")
+    try:
+        assert server.server_address[0] == "0.0.0.0"
+        assert address(server).startswith(f"http://127.0.0.1:{server.server_port}/#t=")
+        assert call(server, "GET", "/api/state")[0].status == 200
+        assert call(server, "GET", "/api/state", host="evil.example:80")[0].status == 403
+        assert call(server, "GET", "/api/state", token=False)[0].status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_api_calls_without_the_token_are_refused(srv):
@@ -150,3 +166,101 @@ def test_unknown_crop_and_exhibit_pictures_are_404(srv):
     assert call(srv, "GET", "/api/crop/C9.png")[0].status == 404
     assert call(srv, "GET", "/api/exhibit/E9.png")[0].status == 404
     assert call(srv, "GET", "/api/page/Q1/9?w=100")[0].status in (400, 404)
+
+
+# ---------------------------------------------------------------- DINOv2 research screen API
+
+
+def test_state_exposes_dino_profiles_and_shell_includes_ai_screen(srv):
+    status, state = jcall(srv, "GET", "/api/state")
+    assert status == 200
+    dino = state["dino"]
+    assert dino["default_profile"] == "light"
+    assert dino["min_known"] == 2
+    assert dino["recommended_known"] == 5
+    assert [p["name"] for p in dino["profiles"]] == ["light", "flagship"]
+    assert dino["loaded_profiles"] == []
+
+    resp, html = call(srv, "GET", "/", token=False)
+    assert resp.status == 200
+    assert b'id="btnDino"' in html and b'id="dlgDino"' in html
+
+
+def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monkeypatch):
+    from test_dino_maxsim import _StubScorer
+    from forensic_hand import dino_maxsim
+
+    case = Case.create(tmp_path / "dino-case", title="DINO UI test")
+    q_png = save_image(tmp_path / "q.png", signature_image(1), dpi=(300, 300))
+    case.add_evidence(q_png, role="questioned")
+    for idx in range(3):
+        k_png = save_image(tmp_path / f"k{idx}.png", signature_image(10 + idx), dpi=(300, 300))
+        case.add_evidence(k_png, role="known")
+
+    server, _thread = start_server(case.path, port=0)
+    try:
+        # Make 1 questioned crop (C1) and 3 known crops (C2, C3, C4)
+        assert jcall(server, "POST", "/api/crop", {"evidence_id": "Q1", "page": 1, "box": [0, 0, 600, 300]})[0] == 200
+        for kid in ("K1", "K2", "K3"):
+            assert jcall(server, "POST", "/api/crop", {"evidence_id": kid, "page": 1, "box": [0, 0, 600, 300]})[0] == 200
+
+        # Token required on /api/dino
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]}, token=False)[0] == 403
+
+        # Inject fast stub scorer (no PyTorch required in core test suite)
+        created = []
+
+        def _fake_scorer(profile="light", local_only=False, **kw):
+            s = _StubScorer(profile=profile)
+            created.append((profile, local_only))
+            return s
+
+        monkeypatch.setattr(dino_maxsim, "DinoScorer", _fake_scorer)
+        ledger_before = len(Case.open(case.path).ledger.entries())
+
+        # Light hybrid run (default)
+        status, res = jcall(server, "POST", "/api/dino", {
+            "questioned": "C1", "known": ["C2", "C3", "C4"],
+        })
+        assert status == 200
+        assert res["profile"] == "light"
+        assert res["backbone"] == "dinov2_vitl14_reg"
+        assert res["mode"] == "hybrid"
+        assert res["aggregation"] == "mix3"
+        assert res["line_quality"] is not None
+        assert res["weights"] == {"neural": 0.7, "handcrafted": 0.1, "line_quality": 0.2}
+        assert res["recorded_in_ledger"] is False
+        assert "Not a likelihood ratio" in res["status"]
+        assert any("5 or more known" in w for w in res["warnings"])
+        # Read-only: case ledger must NOT change!
+        assert len(Case.open(case.path).ledger.entries()) == ledger_before
+
+        # Repeated light call reuses cached scorer (only 1 created for light)
+        status2, _ = jcall(server, "POST", "/api/dino", {
+            "questioned": "C1", "known": ["C2", "C3", "C4"], "profile": "light",
+        })
+        assert status2 == 200
+        assert created == [("light", False)]
+
+        # Flagship neural run + leave-one-out warning when target is a known crop
+        status3, res_flag = jcall(server, "POST", "/api/dino", {
+            "questioned": "C2", "known": ["C3", "C4"], "profile": "flagship", "mode": "neural",
+        })
+        assert status3 == 200
+        assert res_flag["profile"] == "flagship"
+        assert res_flag["backbone"] == "dinov2_vitg14_reg"
+        assert res_flag["mode"] == "neural"
+        assert res_flag["handcrafted"] is None
+        assert res_flag["line_quality"] is None
+        assert any("leave-one-out" in w for w in res_flag["warnings"])
+        assert len(Case.open(case.path).ledger.entries()) == ledger_before
+
+        # Validation errors return HTTP 400 with plain error
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2"]})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C1", "C2"]})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "bad"})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "mode": "bad"})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "local_only": "yes"})[0] == 400
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,0 +1,727 @@
+"""Frozen Multi-Layer DINOv2 Ink-Patch MaxSim signature scorer (optional ML research module).
+
+Supports two locked, versioned profiles using frozen Apache 2.0 Meta DINOv2-with-registers
+backbones (zero fine-tuning -> no cross-domain overfitting across scripts, pens, or DPIs):
+
+  - "light"    (default): dinov2_vitl14_reg (304M) @ 280x560, layers (14, 16, 17, 19)
+  - "flagship" (local GPU): dinov2_vitg14_reg (1.1B) @ 280x560, layers (25, 27, 29, 31)
+
+Method
+1. Preprocess with speck-resistant Otsu [0.5, 99.5] percentile cropping onto a pure-white
+   1:2 canvas resized to 280x560 (20x40 = 800 patches of 14x14 px), preserving original
+   greyscale ink darkness.
+2. Extract normalized intermediate ViT patch tokens at the profile's mid-upper layers and
+   keep only the top-128 ink-bearing patches (ignoring white background padding).
+3. Compute bidirectional Ink-Patch MaxSim distance between signatures:
+       d(A, B) = 1 - 0.5 * (mean_{a in A} max_{b in B} cos(a, b)
+                          + mean_{b in B} max_{a in A} cos(b, a))
+4. Score each layer L with the same writer-normalized forensic log-ratio as writer.py:
+       log_ratio_L = clip(ln((d_L + floor) / (s_L + floor)), -2.5, 2.5)
+       nn_score    = -sum(w_L * log_ratio_L)
+5. Optionally blend 70% DINOv2 MaxSim (mix3: mean + closest-2 + bidirectional union-bank)
+   + 20% native-resolution forensic line-quality (line_quality.py, 12 micro-kinematics)
+   + 10% handcrafted 12-group writer score (writer.py).
+
+Core forensic-hand stays dependency-light: PyTorch and torchvision are imported lazily only
+when DinoScorer is instantiated (`pip install "forensic-hand[ml]"`).
+
+Status: Raw research score. Not a likelihood ratio and not calibrated for casework until
+calibrated and released through Stage 4 (fhand prereg / calibrate / validate / release).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from . import line_quality, writer
+from .config import DEFAULTS
+from .imaging import to_8bit
+
+DINO_FEATURE_VERSION = 1
+RAW_SCORE_STATUS = "Raw research score. Not a likelihood ratio. Not validated for casework verdicts."
+
+AGGREGATIONS: tuple[str, ...] = ("mix3", "mean", "union_bi", "min2")
+DEFAULT_AGGREGATION = "mix3"
+
+PATCH_SIZE = 14
+FLOOR = 0.01
+LOG_RATIO_LIMIT = 2.5
+MAX_INK_PATCHES = 128
+INK_PATCH_THRESHOLD = 0.012
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class DinoError(Exception):
+    """The DINOv2 scorer could not run. The message is plain language."""
+
+
+@dataclass(frozen=True)
+class DinoProfile:
+    name: str
+    backbone: str
+    height: int
+    width: int
+    layers: tuple[int, ...]
+    layer_weights_equal: tuple[float, ...]
+    layer_weights_simplex4: tuple[float, ...]
+    hybrid_layer_weights: str = "equal"
+    hybrid_nn_weight: float = 0.70
+    hybrid_hand_weight: float = 0.10
+    hybrid_lq_weight: float = 0.20
+    params_millions: int = 0
+    description: str = ""
+
+
+# Locked profiles verified across 11 signature datasets (4 train-weight + 7 strictly unseen).
+PROFILES: dict[str, DinoProfile] = {
+    "light": DinoProfile(
+        name="light",
+        backbone="dinov2_vitl14_reg",
+        height=280,
+        width=560,
+        layers=(14, 16, 17, 19),
+        layer_weights_equal=(0.25, 0.25, 0.25, 0.25),
+        layer_weights_simplex4=(0.49118, 0.25947, 0.16532, 0.08403),
+        hybrid_layer_weights="equal",
+        hybrid_nn_weight=0.70,
+        hybrid_hand_weight=0.10,
+        hybrid_lq_weight=0.20,
+        params_millions=304,
+        description="Practical DINOv2-Large (304M) @ 280x560 — ~3x faster, runs well on CPU or mid-range GPU.",
+    ),
+    "flagship": DinoProfile(
+        name="flagship",
+        backbone="dinov2_vitg14_reg",
+        height=280,
+        width=560,
+        layers=(25, 27, 29, 31),
+        layer_weights_equal=(0.25, 0.25, 0.25, 0.25),
+        layer_weights_simplex4=(0.65400, 0.29117, 0.05483, 0.00000),
+        hybrid_layer_weights="simplex4",
+        hybrid_nn_weight=0.70,
+        hybrid_hand_weight=0.10,
+        hybrid_lq_weight=0.20,
+        params_millions=1100,
+        description="Flagship DINOv2-Giant (1.1B) @ 280x560 — strongest cross-script & smartphone accuracy (GPU recommended).",
+    ),
+}
+
+DEFAULT_PROFILE = "light"
+
+# Locked TRAIN_4 handcrafted weights used in the 85/15 hybrid benchmarks (CEDAR/Bengali/Hindi/Dutch).
+# Users may override with any valid 12-group weights dict from `fhand weights`.
+DEFAULT_HAND_WEIGHTS: dict[str, float] | None = None
+
+
+def get_profile(name: str = DEFAULT_PROFILE) -> DinoProfile:
+    if name not in PROFILES:
+        valid = ", ".join(sorted(PROFILES))
+        raise DinoError(f"unknown DINOv2 profile '{name}'; choose one of: {valid}")
+    return PROFILES[name]
+
+
+# ---------------------------------------------------------------- preprocessing (pure numpy + Pillow)
+
+def otsu_threshold(gray: np.ndarray) -> float:
+    """Otsu binarization threshold on an 8-bit [0..255] greyscale image array."""
+    hist, _ = np.histogram(gray, bins=256, range=(0, 256))
+    hist = hist.astype(np.float64)
+    levels = np.arange(256, dtype=np.float64)
+    w0 = np.cumsum(hist)
+    m0 = np.cumsum(hist * levels)
+    total, mt = w0[-1], m0[-1]
+    if total <= 0:
+        return 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        between = (mt * w0 / total - m0) ** 2 / (w0 * (total - w0) / total)
+    between[~np.isfinite(between)] = 0.0
+    return float(np.argmax(between))
+
+
+def prep_otsu(img: Image.Image, height: int = 280, width: int = 560) -> np.ndarray:
+    """Grey ink on pure white paper, speck-resistant [0.5, 99.5] crop, 1:2 canvas, bicubic resize."""
+    if height % PATCH_SIZE != 0 or width % PATCH_SIZE != 0:
+        raise DinoError(f"height ({height}) and width ({width}) must be multiples of {PATCH_SIZE}")
+    g = to_8bit(img.copy()).convert("L")
+    if max(g.size) > 1400:
+        g.thumbnail((1400, 1400), Image.Resampling.BILINEAR)
+    a = np.asarray(g, dtype=np.float32)
+
+    t = otsu_threshold(a)
+    ink = a < t
+    if not ink.any():
+        # Pure 0/255 binary scans (e.g. BHSig260): Otsu threshold is 0, ink pixels are 0.
+        ink = a <= t
+    ys, xs = np.nonzero(ink)
+    if xs.size >= 20:
+        x0, x1 = np.percentile(xs, [0.5, 99.5]).astype(int)
+        y0, y1 = np.percentile(ys, [0.5, 99.5]).astype(int)
+        margin = max(4, int(0.03 * max(int(x1 - x0), int(y1 - y0))))
+        x0 = max(0, int(x0) - margin)
+        y0 = max(0, int(y0) - margin)
+        x1 = min(a.shape[1], int(x1) + margin + 1)
+        y1 = min(a.shape[0], int(y1) + margin + 1)
+    else:
+        x0, y0, x1, y1 = 0, 0, a.shape[1], a.shape[0]
+
+    cropped = np.where(ink, a, 255.0)[y0:y1, x0:x1]
+    ch, cw = cropped.shape
+    if cw >= 2 * ch:
+        nh, nw = math.ceil(cw / 2), cw
+    else:
+        nh, nw = ch, 2 * ch
+    canvas = np.full((nh, nw), 255.0, dtype=np.float32)
+    oy, ox = (nh - ch) // 2, (nw - cw) // 2
+    canvas[oy:oy + ch, ox:ox + cw] = cropped
+    small = Image.fromarray(canvas.astype(np.uint8), mode="L").resize(
+        (width, height), Image.Resampling.BICUBIC, reducing_gap=2.0
+    )
+    return np.asarray(small, dtype=np.uint8)
+
+
+def patch_ink_density(arr_u8: np.ndarray, patch_size: int = PATCH_SIZE) -> np.ndarray:
+    """Mean ink darkness (1 - gray/255) per non-overlapping patch -> flat [n_patches] float32."""
+    h, w = arr_u8.shape
+    if h % patch_size != 0 or w % patch_size != 0:
+        raise DinoError(f"array shape {arr_u8.shape} is not divisible by patch size {patch_size}")
+    ink = np.clip(1.0 - arr_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+    gh, gw = h // patch_size, w // patch_size
+    return ink.reshape(gh, patch_size, gw, patch_size).mean(axis=(1, 3)).reshape(-1)
+
+
+# ---------------------------------------------------------------- MaxSim distance & comparison (pure numpy)
+
+def symmetric_maxsim_distance(
+    patches_a: np.ndarray,
+    mask_a: np.ndarray,
+    patches_b: np.ndarray,
+    mask_b: np.ndarray,
+) -> float:
+    """Bidirectional Ink-Patch MaxSim distance in [0, 2] between two normalized patch sets.
+
+    patches_*: [K, D] L2-normalized patch embeddings (float16/float32).
+    mask_*:    [K] boolean mask marking valid ink-bearing patches.
+    """
+    va = patches_a[np.asarray(mask_a, dtype=bool)].astype(np.float32, copy=False)
+    vb = patches_b[np.asarray(mask_b, dtype=bool)].astype(np.float32, copy=False)
+    if va.shape[0] == 0 or vb.shape[0] == 0:
+        raise DinoError("cannot compare signatures with zero ink-bearing patches")
+    sim = va @ vb.T  # [Na, Nb]
+    a2b = float(sim.max(axis=1).mean())
+    b2a = float(sim.max(axis=0).mean())
+    return max(0.0, 1.0 - 0.5 * (a2b + b2a))
+
+
+def _resolve_layer_weights(profile: DinoProfile, layer_weights: str | dict[int, float] | None) -> dict[int, float]:
+    layers = profile.layers
+    if layer_weights is None or layer_weights == "equal":
+        return dict(zip(layers, profile.layer_weights_equal, strict=True))
+    if layer_weights == "simplex4":
+        return dict(zip(layers, profile.layer_weights_simplex4, strict=True))
+    if isinstance(layer_weights, dict):
+        if set(layer_weights) != set(layers):
+            raise DinoError(f"layer_weights keys must match profile layers {list(layers)}")
+        vals = [float(layer_weights[L]) for L in layers]
+        if any(not math.isfinite(v) or v < 0 for v in vals):
+            raise DinoError("layer weights must be finite numbers >= 0")
+        total = sum(vals)
+        if abs(total - 1.0) > 1e-4:
+            raise DinoError(f"layer weights must sum to 1.0 (got {total:.6f})")
+        return {L: float(layer_weights[L]) for L in layers}
+    raise DinoError(f"invalid layer_weights {layer_weights!r}; use 'equal', 'simplex4', or a layer dict")
+
+
+def _valid_patches(patches: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    v = patches[np.asarray(mask, dtype=bool)].astype(np.float32, copy=False)
+    if v.shape[0] == 0:
+        raise DinoError("cannot compare signatures with zero ink-bearing patches")
+    return v
+
+
+def _layer_aggregation_stats(
+    q_p: np.ndarray,
+    q_mask: np.ndarray,
+    k_ps: list[np.ndarray],
+    k_masks: list[np.ndarray],
+    floor: float,
+) -> dict[str, dict[str, float]]:
+    """Compute order-invariant mean, min2, union_bi, and mix3 log-ratio stats for one ViT layer."""
+    qv = _valid_patches(q_p, q_mask)
+    kvs = [_valid_patches(kp, km) for kp, km in zip(k_ps, k_masks, strict=True)]
+    k_cnt = len(kvs)
+
+    # Questioned <-> each known
+    q2k_dists = np.empty(k_cnt, dtype=np.float64)
+    k2q_dists = np.empty(k_cnt, dtype=np.float64)
+    q_best_over_u = np.full(qv.shape[0], -np.inf, dtype=np.float32)
+    for i, kv in enumerate(kvs):
+        sim = qv @ kv.T  # [Nq, Nk_i]
+        row_max = sim.max(axis=1)
+        col_max = sim.max(axis=0)
+        q2k_dists[i] = max(0.0, 1.0 - float(row_max.mean()))
+        k2q_dists[i] = max(0.0, 1.0 - float(col_max.mean()))
+        q_best_over_u = np.maximum(q_best_over_u, row_max)
+    bi_qk = 0.5 * (q2k_dists + k2q_dists)
+
+    # Known <-> known pairwise (order-invariant across known permutation)
+    kk_bi = np.zeros((k_cnt, k_cnt), dtype=np.float64)
+    k_best_over_other = [np.full(kv.shape[0], -np.inf, dtype=np.float32) for kv in kvs]
+    pair_bi: list[float] = []
+    for i in range(k_cnt):
+        for j in range(i + 1, k_cnt):
+            sim = kvs[i] @ kvs[j].T  # [Nk_i, Nk_j]
+            row_max = sim.max(axis=1)
+            col_max = sim.max(axis=0)
+            dij = max(0.0, 1.0 - float(row_max.mean()))
+            dji = max(0.0, 1.0 - float(col_max.mean()))
+            dbi = 0.5 * (dij + dji)
+            kk_bi[i, j] = dbi
+            kk_bi[j, i] = dbi
+            pair_bi.append(dbi)
+            k_best_over_other[i] = np.maximum(k_best_over_other[i], row_max)
+            k_best_over_other[j] = np.maximum(k_best_over_other[j], col_max)
+
+    def _lr_entry(d_val: float, s_val: float) -> dict[str, float]:
+        ratio = (d_val + floor) / (s_val + floor)
+        lr = max(-LOG_RATIO_LIMIT, min(LOG_RATIO_LIMIT, math.log(ratio)))
+        return {"distance": d_val, "spread": s_val, "ratio": ratio, "log_ratio": lr}
+
+    # 1. Pairwise mean bidirectional MaxSim (v1 baseline)
+    s_mean = float(np.mean(pair_bi))
+    e_mean = _lr_entry(float(np.mean(bi_qk)), s_mean)
+
+    # 2. Closest-2 knowns (LOO calibrated against each known's closest-2 other knowns)
+    m2 = min(2, k_cnt - 1)
+    d_min2 = float(np.mean(np.sort(bi_qk)[:m2]))
+    s_min2_rows = []
+    for i in range(k_cnt):
+        others = [kk_bi[i, j] for j in range(k_cnt) if j != i]
+        s_min2_rows.append(float(np.mean(sorted(others)[:m2])))
+    e_min2 = _lr_entry(d_min2, float(np.mean(s_min2_rows)))
+
+    # 3. Bidirectional Union-Bank MaxSim: 0.5 * d(Q -> union(K)) + 0.5 * mean_i d(k_i -> Q)
+    d_q_to_u = max(0.0, 1.0 - float(q_best_over_u.mean()))
+    d_union_bi = 0.5 * (d_q_to_u + float(np.mean(k2q_dists)))
+    s_k_to_other = float(np.mean([max(0.0, 1.0 - float(v.mean())) for v in k_best_over_other]))
+    s_union_bi = 0.5 * (s_k_to_other + s_mean)
+    e_union_bi = _lr_entry(d_union_bi, s_union_bi)
+
+    # 4. mix3: equal average of mean, min2, and union_bi log-ratios
+    lr_mix3 = (e_mean["log_ratio"] + e_min2["log_ratio"] + e_union_bi["log_ratio"]) / 3.0
+    e_mix3 = {
+        "distance": (e_mean["distance"] + e_min2["distance"] + e_union_bi["distance"]) / 3.0,
+        "spread": (e_mean["spread"] + e_min2["spread"] + e_union_bi["spread"]) / 3.0,
+        "ratio": math.exp(lr_mix3),
+        "log_ratio": lr_mix3,
+    }
+    return {"mean": e_mean, "min2": e_min2, "union_bi": e_union_bi, "mix3": e_mix3}
+
+
+def compare(
+    questioned: dict,
+    knowns: list[dict],
+    min_known: int = DEFAULTS["score_min_known"],
+    layer_weights: str | dict[int, float] | None = "equal",
+    floor: float = FLOOR,
+    aggregation: str = DEFAULT_AGGREGATION,
+) -> dict:
+    """Compare a questioned signature's DINOv2 patch record against known signature records.
+
+    Returns the same explainable per-layer log-ratio structure as writer.compare():
+    0 means as close to the knowns as the knowns are to each other; below 0 means farther away.
+    """
+    if len(knowns) < min_known:
+        raise DinoError(f"the score needs {min_known} or more known signatures; it has {len(knowns)}")
+    if aggregation not in AGGREGATIONS:
+        valid = ", ".join(AGGREGATIONS)
+        raise DinoError(f"unknown MaxSim aggregation '{aggregation}'; choose one of: {valid}")
+
+    profile_name = questioned.get("profile")
+    profile = get_profile(str(profile_name))
+    for rec in (questioned, *knowns):
+        if rec.get("version") != DINO_FEATURE_VERSION:
+            raise DinoError(
+                f"patch features have version {rec.get('version')}; expected {DINO_FEATURE_VERSION}"
+            )
+        if rec.get("profile") != profile.name:
+            raise DinoError(
+                f"profile mismatch: questioned uses '{profile.name}' but a known uses '{rec.get('profile')}'"
+            )
+
+    w_map = _resolve_layer_weights(profile, layer_weights)
+    q_mask = questioned["mask"]
+    k_masks = [k["mask"] for k in knowns]
+
+    layer_details: dict[str, dict] = {}
+    weighted_log_sum = 0.0
+    for L in profile.layers:
+        q_p = questioned["layers"][L]
+        k_ps = [k["layers"][L] for k in knowns]
+        aggs = _layer_aggregation_stats(q_p, q_mask, k_ps, k_masks, floor=floor)
+        chosen = aggs[aggregation]
+        w = w_map[L]
+        weighted_log_sum += w * chosen["log_ratio"]
+        layer_details[f"L{L}"] = {
+            "distance": round(chosen["distance"], 6),
+            "spread": round(chosen["spread"], 6),
+            "ratio": round(chosen["ratio"], 4),
+            "log_ratio": round(chosen["log_ratio"], 4),
+            "weight": round(w, 5),
+            "aggregations": {
+                k: round(-aggs[k]["log_ratio"], 4) for k in ("mean", "min2", "union_bi")
+            },
+        }
+
+    score = -weighted_log_sum
+    return {
+        "score": round(score, 6),
+        "profile": profile.name,
+        "backbone": profile.backbone,
+        "resolution": [profile.height, profile.width],
+        "aggregation": aggregation,
+        "layers": layer_details,
+        "known_count": len(knowns),
+        "feature_version": DINO_FEATURE_VERSION,
+        "status": RAW_SCORE_STATUS,
+    }
+
+
+def blend_scores(nn_score: float, hand_score: float | None, nn_weight: float = 0.85) -> tuple[float, str]:
+    """Blend neural MaxSim score with handcrafted writer score (falls back cleanly if hand_score is None)."""
+    if not (0.0 <= nn_weight <= 1.0):
+        raise DinoError(f"nn_weight must be between 0 and 1 (got {nn_weight})")
+    if hand_score is None:
+        return round(float(nn_score), 6), "neural-only-fallback"
+    return round(float(nn_weight * nn_score + (1.0 - nn_weight) * hand_score), 6), "hybrid"
+
+
+def blend_v2_scores(
+    nn_score: float,
+    hand_score: float | None,
+    lq_score: float | None,
+    nn_weight: float = 0.70,
+    hand_weight: float = 0.10,
+    lq_weight: float = 0.20,
+) -> tuple[float, str, dict[str, float]]:
+    """Blend neural MaxSim + handcrafted 12-group + native 12-feature line-quality scores.
+
+    Gracefully renormalizes over whichever non-neural modules succeeded if either is None.
+    """
+    for name, val in (("nn_weight", nn_weight), ("hand_weight", hand_weight), ("lq_weight", lq_weight)):
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise DinoError(f"{name} must be between 0 and 1 (got {val})")
+    total_req = nn_weight + hand_weight + lq_weight
+    if abs(total_req - 1.0) > 1e-4:
+        raise DinoError(f"hybrid blend weights must sum to 1.0 (got {total_req:.6f})")
+
+    w_nn = nn_weight
+    w_h = hand_weight if hand_score is not None else 0.0
+    w_lq = lq_weight if lq_score is not None else 0.0
+    if w_h == 0.0 and w_lq == 0.0:
+        eff = {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0}
+        return round(float(nn_score), 6), "neural-only-fallback", eff
+
+    # Keep neural weight fixed when at least one non-neural module succeeded,
+    # redistributing any missing non-neural share onto the available non-neural module.
+    non_nn_budget = 1.0 - w_nn
+    non_nn_avail = w_h + w_lq
+    if non_nn_avail > 0.0:
+        w_h = non_nn_budget * (w_h / non_nn_avail)
+        w_lq = non_nn_budget * (w_lq / non_nn_avail)
+    eff = {
+        "neural": round(w_nn, 6),
+        "handcrafted": round(w_h, 6),
+        "line_quality": round(w_lq, 6),
+    }
+    score = w_nn * float(nn_score) + (w_h * float(hand_score) if hand_score is not None else 0.0) + (
+        w_lq * float(lq_score) if lq_score is not None else 0.0
+    )
+    return round(score, 6), "hybrid", eff
+
+
+# ---------------------------------------------------------------- PyTorch extractor (lazy import)
+
+def _import_torch():
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError as exc:
+        raise DinoError(
+            "the DINOv2 scorer requires PyTorch; install the optional ML extra with: "
+            "pip install 'forensic-hand[ml]' (or uv sync --extra ml)"
+        ) from exc
+    return torch, F
+
+
+def _pick_device(torch_mod, requested: str) -> str:
+    req = requested.lower()
+    if req == "auto":
+        if torch_mod.cuda.is_available():
+            return "cuda"
+        if getattr(torch_mod.backends, "mps", None) and torch_mod.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if req.startswith("cuda") and not torch_mod.cuda.is_available():
+        raise DinoError("CUDA device was requested, but no CUDA GPU is available on this machine")
+    return requested
+
+
+class DinoScorer:
+    """Lazy-loading frozen DINOv2 ink-patch feature extractor supporting 'light' and 'flagship' profiles."""
+
+    def __init__(
+        self,
+        profile: str = DEFAULT_PROFILE,
+        device: str = "auto",
+        weights_dir: str | Path | None = None,
+        local_only: bool = False,
+    ) -> None:
+        self.profile = get_profile(profile)
+        self._requested_device = device
+        self._weights_dir = Path(weights_dir) if weights_dir else None
+        self._local_only = local_only
+        self._backbone = None
+        self._device: str | None = None
+
+    @property
+    def device(self) -> str:
+        if self._device is None:
+            torch, _ = _import_torch()
+            self._device = _pick_device(torch, self._requested_device)
+        return self._device
+
+    def _load_backbone(self):
+        if self._backbone is not None:
+            return self._backbone
+        torch, _ = _import_torch()
+        self._device = _pick_device(torch, self._requested_device)
+
+        prev_torch_home = os.environ.get("TORCH_HOME")
+        if self._weights_dir is not None:
+            self._weights_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["TORCH_HOME"] = str(self._weights_dir)
+
+        try:
+            hub_dir = Path(torch.hub.get_dir())
+            local_repo = None
+            for cand in hub_dir.glob("facebookresearch_dinov2_*"):
+                if cand.is_dir():
+                    local_repo = cand
+                    break
+
+            if self._local_only:
+                if local_repo is None:
+                    raise DinoError(
+                        f"offline mode (--local-only) requested, but no cached DINOv2 repo was found in {hub_dir}"
+                    )
+                ckpt_dir = hub_dir / "checkpoints"
+                matches = list(ckpt_dir.glob(f"{self.profile.backbone}*pretrain*.pth")) if ckpt_dir.is_dir() else []
+                if not matches:
+                    raise DinoError(
+                        f"offline mode (--local-only) requested, but cached weights for "
+                        f"'{self.profile.backbone}' were not found in {ckpt_dir}"
+                    )
+                model = torch.hub.load(str(local_repo), self.profile.backbone, source="local", verbose=False)
+            elif local_repo is not None:
+                model = torch.hub.load(str(local_repo), self.profile.backbone, source="local", verbose=False)
+            else:
+                model = torch.hub.load("facebookresearch/dinov2", self.profile.backbone, verbose=False)
+        except DinoError:
+            raise
+        except Exception as exc:
+            raise DinoError(f"failed to load DINOv2 backbone '{self.profile.backbone}': {exc}") from exc
+        finally:
+            if self._weights_dir is not None:
+                if prev_torch_home is None:
+                    os.environ.pop("TORCH_HOME", None)
+                else:
+                    os.environ["TORCH_HOME"] = prev_torch_home
+
+        for param in model.parameters():
+            param.requires_grad = False
+        self._backbone = model.to(self._device).eval()
+        return self._backbone
+
+    def features(self, img: Image.Image) -> dict:
+        """Extract normalized top-K ink patch embeddings for one signature image."""
+        return self.features_batch([img])[0]
+
+    def features_batch(self, imgs: list[Image.Image], batch_size: int = 16) -> list[dict]:
+        """Extract normalized top-K ink patch embeddings for a list of signature images."""
+        if not imgs:
+            return []
+        torch, F = _import_torch()
+        model = self._load_backbone()
+        dev = self.device
+        p = self.profile
+
+        arrs = [prep_otsu(im, height=p.height, width=p.width) for im in imgs]
+        inks = [patch_ink_density(a, patch_size=PATCH_SIZE) for a in arrs]
+
+        mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+        use_bf16 = dev.startswith("cuda") and torch.cuda.is_bf16_supported()
+        eff_batch = min(batch_size, 4) if (p.params_millions >= 1000 and not use_bf16) else batch_size
+
+        results: list[dict] = []
+        with torch.no_grad():
+            for start in range(0, len(arrs), eff_batch):
+                batch_arrs = arrs[start:start + eff_batch]
+                batch_inks = inks[start:start + eff_batch]
+
+                x = torch.from_numpy(np.stack(batch_arrs, axis=0)).float().div_(255.0)  # [B, H, W]
+                x = x.unsqueeze(1).repeat(1, 3, 1, 1)
+                x = ((x - mean) / std).to(dev)
+
+                pink = torch.from_numpy(np.stack(batch_inks, axis=0)).to(dev)  # [B, P]
+                k_sel = min(MAX_INK_PATCHES, pink.shape[1])
+                top_vals, top_idx = torch.topk(pink, k=k_sel, dim=1)
+                top_mask = top_vals > INK_PATCH_THRESHOLD
+                empty = ~top_mask.any(dim=1)
+                if empty.any():
+                    top_mask[empty, 0] = True
+                mask_np = top_mask.cpu().numpy()
+
+                if use_bf16:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        outs = model.get_intermediate_layers(x, n=p.layers, return_class_token=False, norm=True)
+                else:
+                    outs = model.get_intermediate_layers(x, n=p.layers, return_class_token=False, norm=True)
+
+                dim = outs[0].shape[-1]
+                gather_idx = top_idx.unsqueeze(-1).expand(-1, -1, dim)
+                per_layer_np: dict[int, np.ndarray] = {}
+                for L, pt in zip(p.layers, outs, strict=True):
+                    pt_n = F.normalize(pt.float(), p=2, dim=-1)
+                    sel = torch.gather(pt_n, dim=1, index=gather_idx).to(torch.float16).cpu().numpy()
+                    per_layer_np[L] = sel
+
+                for bi in range(len(batch_arrs)):
+                    n_ink = int(mask_np[bi].sum())
+                    results.append({
+                        "version": DINO_FEATURE_VERSION,
+                        "profile": p.name,
+                        "backbone": p.backbone,
+                        "resolution": [p.height, p.width],
+                        "ink_patch_count": n_ink,
+                        "mask": mask_np[bi],
+                        "layers": {L: per_layer_np[L][bi] for L in p.layers},
+                    })
+        return results
+
+
+def compare_images(
+    questioned_img: Image.Image,
+    known_imgs: list[Image.Image],
+    scorer: DinoScorer,
+    mode: str = "hybrid",
+    cfg: dict | None = None,
+    min_known: int | None = None,
+    nn_weight: float | None = None,
+    hand_weight: float | None = None,
+    lq_weight: float | None = None,
+    layer_weights: str | dict[int, float] | None = None,
+    hand_weights: dict[str, float] | None = None,
+    aggregation: str = DEFAULT_AGGREGATION,
+) -> dict:
+    """High-level helper: compare a questioned signature image against known signature images.
+
+    mode:
+      - "hybrid" (default): 70% DINOv2 Ink-Patch MaxSim (mix3, equal layers)
+                            + 20% native-resolution line-quality (12 micro-kinematics)
+                            + 10% handcrafted 12-group writer score.
+      - "neural":           100% DINOv2 Ink-Patch MaxSim (defaults to locked simplex4 layer weights).
+    """
+    if mode not in ("hybrid", "neural"):
+        raise DinoError(f"unknown mode '{mode}'; choose 'hybrid' or 'neural'")
+    cfg_use = dict(cfg or DEFAULTS)
+    k_min = cfg_use["score_min_known"] if min_known is None else min_known
+    if len(known_imgs) < k_min:
+        raise DinoError(f"the score needs {k_min} or more known signatures; it has {len(known_imgs)}")
+
+    lw = layer_weights if layer_weights is not None else (
+        scorer.profile.hybrid_layer_weights if mode == "hybrid" else "simplex4"
+    )
+    all_recs = scorer.features_batch([questioned_img, *known_imgs])
+    nn_res = compare(all_recs[0], all_recs[1:], min_known=k_min, layer_weights=lw, aggregation=aggregation)
+
+    if mode == "neural":
+        return {
+            "score": nn_res["score"],
+            "mode": "neural",
+            "aggregation": aggregation,
+            "weights": {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0},
+            "profile": scorer.profile.name,
+            "backbone": scorer.profile.backbone,
+            "device": scorer.device,
+            "neural": nn_res,
+            "handcrafted": None,
+            "line_quality": None,
+            "status": RAW_SCORE_STATUS,
+        }
+
+    # Hybrid v2 mode: compute handcrafted 12-group + native 12-feature line-quality alongside neural MaxSim.
+    q_hand = writer.features(questioned_img, cfg_use)
+    k_hands = [writer.features(im, cfg_use) for im in known_imgs]
+    valid_k_hands = [h for h in k_hands if h is not None]
+    hand_res = None
+    hand_score = None
+    if q_hand is not None and len(valid_k_hands) >= k_min:
+        try:
+            hand_res = writer.compare(q_hand, valid_k_hands, min_known=k_min, weights=hand_weights)
+            hand_score = hand_res["score"]
+        except writer.ScoreError:
+            hand_res = None
+
+    q_lq = line_quality.features(questioned_img)
+    k_lqs = [line_quality.features(im) for im in known_imgs]
+    valid_k_lqs = [x for x in k_lqs if x is not None]
+    lq_res = None
+    lq_score = None
+    if q_lq is not None and len(valid_k_lqs) >= k_min:
+        try:
+            lq_res = line_quality.compare(q_lq, valid_k_lqs, min_known=k_min)
+            lq_score = lq_res["score"]
+        except line_quality.LineQualityError:
+            lq_res = None
+
+    # Resolve blend weights: default 70/10/20; if caller overrides nn_weight alone, split remainder 1:2 (hand:lq).
+    p = scorer.profile
+    if nn_weight is None and hand_weight is None and lq_weight is None:
+        w_nn, w_h, w_lq = p.hybrid_nn_weight, p.hybrid_hand_weight, p.hybrid_lq_weight
+    elif hand_weight is None and lq_weight is None:
+        w_nn = float(nn_weight)
+        rem = max(0.0, 1.0 - w_nn)
+        base_rem = p.hybrid_hand_weight + p.hybrid_lq_weight
+        h_share = (p.hybrid_hand_weight / base_rem) if base_rem > 0 else 0.5
+        w_h, w_lq = rem * h_share, rem * (1.0 - h_share)
+    else:
+        w_nn = p.hybrid_nn_weight if nn_weight is None else float(nn_weight)
+        w_h = p.hybrid_hand_weight if hand_weight is None else float(hand_weight)
+        w_lq = p.hybrid_lq_weight if lq_weight is None else float(lq_weight)
+
+    final_score, effective_mode, eff_weights = blend_v2_scores(
+        nn_res["score"], hand_score, lq_score, nn_weight=w_nn, hand_weight=w_h, lq_weight=w_lq
+    )
+    return {
+        "score": final_score,
+        "mode": effective_mode,
+        "aggregation": aggregation,
+        "nn_weight": eff_weights["neural"],
+        "weights": eff_weights,
+        "profile": scorer.profile.name,
+        "backbone": scorer.profile.backbone,
+        "device": scorer.device,
+        "neural": nn_res,
+        "handcrafted": hand_res,
+        "line_quality": lq_res,
+        "status": RAW_SCORE_STATUS,
+    }

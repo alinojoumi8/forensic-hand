@@ -22,6 +22,10 @@ dev = [
     "pytest-cov>=5",
     "pyhanko>=0.25",
 ]
+ml = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+]
 
 [project.scripts]
 fhand = "forensic_hand.cli:main"

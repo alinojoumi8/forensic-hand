@@ -28,14 +28,25 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__
+from . import __version__, dino_maxsim
 from .case import Case, CaseError
+from .dino_maxsim import DinoError
 from .findings import count_levels
 from .ledger import LedgerError
 from .pages import page_geometry, render_preview
 from .report import write_report
 from .seal import SealError, create_seal, timestamp_seal
-from .work import add_crop, add_measurement, add_note, make_exhibit, run_clone_check, run_score, score_status
+from .work import (
+    add_crop,
+    add_measurement,
+    add_note,
+    dino_status,
+    make_exhibit,
+    run_clone_check,
+    run_dino_screen,
+    run_score,
+    score_status,
+)
 
 MAX_BODY = 256 * 1024
 STATIC = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
@@ -61,9 +72,30 @@ class WorkbenchApp:
         Case.open(self.case_path)                      # fails early when it is not a case
         self.token = secrets.token_urlsafe(32)
         self.port: int | None = None
+        self._dino_lock = threading.Lock()
+        self._dino_scorers: dict[str, dino_maxsim.DinoScorer] = {}
 
     def case(self) -> Case:
         return Case.open(self.case_path)
+
+    def _evict_other_dino_scorers(self, keep_profile: str) -> None:
+        """Keep at most one backbone resident in VRAM so 8-12 GB GPUs never OOM on profile switch."""
+        stale = [k for k in self._dino_scorers if k != keep_profile]
+        if not stale:
+            return
+        for k in stale:
+            self._dino_scorers.pop(k, None)
+        if "torch" in sys.modules:
+            torch_mod = sys.modules["torch"]
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+
+    def _get_dino_scorer(self, profile: str, local_only: bool = False) -> dino_maxsim.DinoScorer:
+        scorer = self._dino_scorers.get(profile)
+        if scorer is None:
+            self._evict_other_dino_scorers(profile)
+            scorer = dino_maxsim.DinoScorer(profile=profile, local_only=local_only)
+        return scorer
 
     # ------------------------------------------------------------ state for the page
 
@@ -103,6 +135,7 @@ class WorkbenchApp:
             "scores": [{k: s.get(k) for k in ("score_id", "questioned", "known", "release_id", "log10_lr", "lr_text",
                                               "verbal", "bounded", "score", "created")}
                        | {"hp": s["propositions"]["hp"], "hd": s["propositions"]["hd"]} for s in state["scores"]],
+            "dino": {**dino_status(), "loaded_profiles": sorted(self._dino_scorers)},
         }
 
     # ------------------------------------------------------------ actions
@@ -124,6 +157,31 @@ class WorkbenchApp:
                                 kind=body.get("kind", "panels"), overlay=body.get("overlay"))
         if path == "/api/score":
             return run_score(case, body.get("questioned"), body.get("known"), body.get("release_id"))
+        if path == "/api/dino":
+            profile = body.get("profile")
+            if profile is None:
+                profile = dino_maxsim.DEFAULT_PROFILE
+            if not isinstance(profile, str):
+                raise CaseError("profile must be 'light' or 'flagship'")
+            dino_maxsim.get_profile(profile)
+            local_only = body.get("local_only", False)
+            if not isinstance(local_only, bool):
+                raise CaseError("local_only must be true or false")
+            mode = body.get("mode", "hybrid")
+            with self._dino_lock:
+                scorer = self._get_dino_scorer(profile, local_only=local_only)
+                result = run_dino_screen(
+                    case,
+                    body.get("questioned"),
+                    body.get("known"),
+                    profile=profile,
+                    mode=mode,
+                    nn_weight=body.get("nn_weight"),
+                    scorer=scorer,
+                    local_only=local_only,
+                )
+                self._dino_scorers[profile] = scorer
+                return result
         if path == "/api/report":
             report = write_report(case)
             return {"report": report.name}
@@ -246,7 +304,7 @@ def make_handler(app: WorkbenchApp):
                 raise HttpError(404, "not found")
             except HttpError as exc:
                 self._json(exc.status, {"error": str(exc)})
-            except (CaseError, SealError, LedgerError) as exc:
+            except (CaseError, SealError, LedgerError, DinoError) as exc:
                 self._json(400, {"error": str(exc)})
             except Exception:  # noqa: BLE001 - never show a stack to the page
                 traceback.print_exc(file=sys.stderr)
@@ -264,22 +322,27 @@ def make_handler(app: WorkbenchApp):
     return Handler
 
 
+ALLOWED_BIND_HOSTS = ("127.0.0.1", "0.0.0.0")
+
+
 class WorkbenchServer(ThreadingHTTPServer):
     daemon_threads = True
     app: WorkbenchApp
 
 
-def create_server(case_path, port: int = 0) -> WorkbenchServer:
+def create_server(case_path, port: int = 0, host: str = "127.0.0.1") -> WorkbenchServer:
+    if host not in ALLOWED_BIND_HOSTS:
+        raise ValueError(f"host must be one of {', '.join(ALLOWED_BIND_HOSTS)}")
     app = WorkbenchApp(case_path)
-    server = WorkbenchServer(("127.0.0.1", port), make_handler(app))
+    server = WorkbenchServer((host, port), make_handler(app))
     server.app = app
     app.port = server.server_port
     return server
 
 
-def start_server(case_path, port: int = 0) -> tuple[WorkbenchServer, threading.Thread]:
+def start_server(case_path, port: int = 0, host: str = "127.0.0.1") -> tuple[WorkbenchServer, threading.Thread]:
     """Start in a background thread (for tests). Call server.shutdown() to stop."""
-    server = create_server(case_path, port)
+    server = create_server(case_path, port, host=host)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread

@@ -3,6 +3,7 @@ cases/
 *.zip
 
 .venv/
+.venv-ml/
 __pycache__/
 *.pyc
 .pytest_cache/

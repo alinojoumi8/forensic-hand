@@ -86,6 +86,8 @@ const ui = {
   focus: { type: "case", id: null }, // what the right panel shows
   compare: [], chart: [],           // crop ids
   measureCrop: null,
+  dinoHistory: [],                  // session-only research screen runs (not in ledger)
+  dinoDraft: { questioned: null, known: null, profile: null, mode: "hybrid", localOnly: false },
 };
 const byId = (list, key, id) => (list || []).find((x) => x[key] === id);
 const evidence = (id) => byId(S.evidence, "id", id);
@@ -297,6 +299,16 @@ function renderInspector() {
     parts.push(el("section", {}, el("h2", { text: "Score" }),
       S.scores.length ? el("div", {}, ...S.scores.map(scoreLine))
         : el("p", { class: "muted", text: S.score.locked ? "Locked: no released calibration in this case." : "No score yet." })));
+    if (ui.dinoHistory.length) {
+      const last = ui.dinoHistory[0];
+      parts.push(el("section", {}, el("h2", { text: "AI screen (session only)" }),
+        el("div", { class: "note" },
+          el("strong", { text: `${last.questioned}: ${last.score >= 0 ? "+" : ""}${last.score.toFixed(4)}` }),
+          el("span", { text: ` (${last.profile} · ${last.mode})` }),
+          el("div", { class: "meta", text: `vs ${last.known.join(", ")} · ${last.device} · not in ledger` })),
+        el("div", { class: "row-actions" },
+          el("button", { class: "btn small", type: "button", text: "Open AI screen", onclick: () => dinoDialog() }))));
+    }
     if (S.clone_check) {
       parts.push(el("section", {}, el("h2", { text: "Copy check" }),
         S.clone_check.findings.length ? el("div", {}, ...S.clone_check.findings.map(findingNode)) : el("p", { class: "muted", text: `No near-identical crops among ${S.clone_check.crops.length}.` })));
@@ -973,8 +985,255 @@ function scoreDialog() {
   if (!$("#dlgScore").open) $("#dlgScore").showModal();
 }
 
+function dinoScoreClass(score) {
+  if (score >= -0.05) return "pos";
+  if (score >= -0.45) return "mid";
+  return "neg";
+}
+
+function dinoResultNode(r) {
+  const pct = ((Math.max(-2.5, Math.min(1.0, r.score)) + 2.5) / 3.5) * 100;
+  const dot = el("span", { class: "dino-meter-dot", title: `Raw score ${r.score.toFixed(4)}` });
+  dot.style.left = `${pct.toFixed(2)}%`;
+  const fmt = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(4)}`;
+  const layers = Object.entries((r.neural && r.neural.layers) || {});
+  const lqFeats = Object.entries((r.line_quality && r.line_quality.features) || {})
+    .sort((a, b) => a[1].score - b[1].score);
+  const w = r.weights || {};
+  const metaParts = [
+    el("span", { text: `Backbone: ${r.backbone}` }),
+    el("span", { text: `Device: ${r.device}` }),
+    el("span", { text: `Neural MaxSim (${r.aggregation || "mix3"}): ${fmt(r.neural.score)}${w.neural != null ? ` (${Math.round(w.neural * 100)}%)` : ""}` }),
+  ];
+  if (r.line_quality) {
+    metaParts.push(el("span", { text: `Line-Quality (12): ${fmt(r.line_quality.score)}${w.line_quality != null ? ` (${Math.round(w.line_quality * 100)}%)` : ""}` }));
+  }
+  if (r.handcrafted) {
+    metaParts.push(el("span", { text: `Handcrafted (12): ${fmt(r.handcrafted.score)}${w.handcrafted != null ? ` (${Math.round(w.handcrafted * 100)}%)` : ""}` }));
+  } else if (!r.line_quality) {
+    metaParts.push(el("span", { text: r.mode === "neural-only-fallback" ? "Non-neural skipped (insufficient ink); used neural only" : "Neural only" }));
+  }
+  return el("div", { class: "dino-result" },
+    el("div", { class: "dino-score-head" },
+      el("div", {},
+        el("span", { class: `dino-score-num ${dinoScoreClass(r.score)}`, text: fmt(r.score) }),
+        el("span", { class: "muted", text: `  raw score (${r.questioned} vs ${r.known.join(", ")})` })),
+      el("span", { class: "tag-pill", text: `${r.profile} · ${r.mode}` })),
+    el("div", { class: "dino-meta-row" }, ...metaParts),
+    el("div", { class: "dino-meter", "aria-label": `Raw score meter: ${r.score.toFixed(4)} on -2.5 to +1.0 scale` },
+      el("span", { class: "dino-meter-zero", title: "0.00 = writer self-consistency baseline" }), dot),
+    el("div", { class: "dino-meter-labels" },
+      el("span", { text: "−2.50 (farther from knowns)" }),
+      el("span", { text: "0.00 (same as knowns)" }),
+      el("span", { text: "+1.00 (closer)" })),
+    el("p", { class: "muted small", text: r.interpretation_guide }),
+    ...(r.warnings || []).map((wMsg) => el("div", { class: "dino-warn", text: wMsg })),
+    lqFeats.length ? el("details", {},
+      el("summary", { class: "muted small", text: `Native line-quality & micro-kinematics (${lqFeats.length} features, most divergent first)` }),
+      el("div", { class: "dino-scroll" },
+        el("table", { class: "pairs" },
+          el("tr", {},
+            el("th", { text: "Feature" }), el("th", { text: "Score" }), el("th", { text: "Distance" }),
+            el("th", { text: "Known spread" }), el("th", { text: "Ratio" })),
+          ...lqFeats.map(([fname, info]) => el("tr", {},
+            el("td", { title: fname, text: info.label || fname }),
+            el("td", { class: `mono ${dinoScoreClass(info.score)}`, text: fmt(info.score) }),
+            el("td", { text: info.distance.toFixed(4) }),
+            el("td", { text: info.spread.toFixed(4) }),
+            el("td", { text: info.ratio.toFixed(3) })))))) : null,
+    layers.length ? el("details", {},
+      el("summary", { class: "muted small", text: `Per-layer ink-patch breakdown (${layers.length} layers)` }),
+      el("div", { class: "dino-scroll" },
+        el("table", { class: "pairs" },
+          el("tr", {},
+            el("th", { text: "Layer" }), el("th", { text: "Distance" }), el("th", { text: "Known spread" }),
+            el("th", { text: "Ratio" }), el("th", { text: "Log-ratio" }), el("th", { text: "Weight" })),
+          ...layers.map(([lname, info]) => el("tr", {},
+            el("td", { class: "mono", text: lname }),
+            el("td", { text: info.distance.toFixed(4) }),
+            el("td", { text: info.spread.toFixed(4) }),
+            el("td", { text: info.ratio.toFixed(3) }),
+            el("td", { text: fmt(info.log_ratio) }),
+            el("td", { text: info.weight.toFixed(3) })))))) : null,
+    el("p", { class: "muted small", text: r.status }));
+}
+
+function dinoDialog() {
+  const body = $("#dinoBody");
+  const info = S.dino || { available: false, default_profile: "light", min_known: 2, recommended_known: 5, profiles: [], install_hint: "pip install -e '.[ml]'" };
+  const roleOf = (c) => (evidence(c.evidence_id) || {}).role || "other";
+  const labelOf = (c) => `${c.crop_id} · ${c.evidence_id} p${c.page} (${roleWord[roleOf(c)] || roleOf(c)})${c.label ? ` · ${c.label}` : ""}`;
+  const validCropIds = new Set(S.crops.map((c) => c.crop_id));
+
+  const draft = ui.dinoDraft;
+  if (!draft.profile || !info.profiles.some((p) => p.name === draft.profile)) draft.profile = info.default_profile || "light";
+  if (!draft.questioned || !validCropIds.has(draft.questioned)) {
+    const firstQ = S.crops.find((c) => roleOf(c) === "questioned") || S.crops[0];
+    draft.questioned = firstQ ? firstQ.crop_id : null;
+  }
+  if (!Array.isArray(draft.known)) {
+    draft.known = S.crops.filter((c) => roleOf(c) === "known" && c.crop_id !== draft.questioned).map((c) => c.crop_id);
+  } else {
+    draft.known = draft.known.filter((id) => validCropIds.has(id) && id !== draft.questioned);
+  }
+
+  const parts = [
+    el("div", { class: "dino-banner" },
+      el("strong", { text: "Read-only research screen. " }),
+      el("span", { text: "Results are kept in this browser session only (never written to the case ledger). This is not a calibrated likelihood ratio and not a verdict." })),
+  ];
+
+  if (!info.available) {
+    parts.push(el("div", { class: "dino-warn" },
+      el("strong", { text: "PyTorch is not installed in this environment. " }),
+      el("span", { text: "Install the optional ML extra to run DINOv2 locally: " }),
+      el("code", { class: "mono", text: info.install_hint })));
+  }
+
+  if (S.crops.length < info.min_known + 1) {
+    parts.push(el("p", { class: "muted", text: `Make at least ${info.min_known + 1} crops first (1 target signature + at least ${info.min_known} reference signatures; ${info.recommended_known}+ knowns recommended).` }));
+  } else {
+    const qSelect = el("select", { id: "dinoQ" },
+      ...S.crops.map((c) => el("option", { value: c.crop_id, text: labelOf(c) })));
+    qSelect.value = draft.questioned;
+
+    const profSelect = el("select", { id: "dinoProfile" },
+      ...info.profiles.map((p) => el("option", {
+        value: p.name,
+        text: `${p.name === "light" ? "Light (default)" : "Flagship (GPU)"} · ${p.backbone} (${p.params_millions}M)`,
+      })));
+    profSelect.value = draft.profile;
+
+    const modeSelect = el("select", { id: "dinoMode" },
+      el("option", { value: "hybrid", text: "Hybrid v2 — 70% DINOv2 + 20% line-quality + 10% handcrafted (default)" }),
+      el("option", { value: "neural", text: "Neural only — 100% DINOv2 MaxSim (simplex4)" }));
+    modeSelect.value = draft.mode;
+
+    const profDesc = el("p", { class: "muted small" });
+    const updateProfDesc = () => {
+      const p = info.profiles.find((x) => x.name === profSelect.value);
+      profDesc.textContent = p ? `${p.description} Layers: ${p.layers.join(", ")} @ ${p.resolution[0]}×${p.resolution[1]}.` : "";
+    };
+    updateProfDesc();
+    profSelect.onchange = () => { draft.profile = profSelect.value; updateProfDesc(); };
+    modeSelect.onchange = () => { draft.mode = modeSelect.value; };
+
+    const countSpan = el("span", { class: "muted small" });
+    const knownGrid = el("div", { class: "dino-known-grid" });
+    const renderKnownBoxes = () => {
+      draft.known = draft.known.filter((id) => id !== draft.questioned);
+      const chosenSet = new Set(draft.known);
+      knownGrid.replaceChildren(...S.crops.map((c) => {
+        const isTarget = c.crop_id === draft.questioned;
+        const cb = el("input", {
+          type: "checkbox", value: c.crop_id, disabled: isTarget,
+          onchange: () => {
+            if (cb.checked) { if (!draft.known.includes(c.crop_id)) draft.known.push(c.crop_id); }
+            else draft.known = draft.known.filter((id) => id !== c.crop_id);
+            updateCount();
+          },
+        });
+        cb.checked = !isTarget && chosenSet.has(c.crop_id);
+        return el("label", { class: `check${isTarget ? " disabled" : ""}`, title: labelOf(c) },
+          cb, el("span", { class: `badge ${roleOf(c)}`, text: c.crop_id }), ` ${c.evidence_id} p${c.page}${c.label ? ` · ${c.label}` : ""}`);
+      }));
+      updateCount();
+    };
+    const updateCount = () => {
+      const n = draft.known.length;
+      countSpan.textContent = n < info.recommended_known
+        ? `${n} selected (${info.recommended_known}+ recommended; min ${info.min_known})`
+        : `${n} selected`;
+    };
+    qSelect.onchange = () => { draft.questioned = qSelect.value; renderKnownBoxes(); };
+    renderKnownBoxes();
+
+    const offlineBox = el("input", { type: "checkbox", id: "dinoOffline" });
+    offlineBox.checked = Boolean(draft.localOnly);
+    offlineBox.onchange = () => { draft.localOnly = offlineBox.checked; };
+
+    const runBtn = el("button", {
+      class: "btn primary", type: "button", id: "dinoRun",
+      disabled: !info.available,
+      text: "Run AI screen",
+    });
+    runBtn.onclick = async () => {
+      if (!draft.questioned) return toast("Choose a target crop first.", true);
+      if (draft.known.length < info.min_known) return toast(`Choose at least ${info.min_known} reference crops.`, true);
+      runBtn.disabled = true;
+      runBtn.textContent = "Running DINOv2…";
+      try {
+        const result = await api("/api/dino", {
+          questioned: draft.questioned,
+          known: [...draft.known],
+          profile: draft.profile,
+          mode: draft.mode,
+          local_only: draft.localOnly,
+        });
+        ui.dinoHistory.unshift(result);
+        if (ui.dinoHistory.length > 20) ui.dinoHistory.length = 20;
+        renderInspector();
+        toast(`DINOv2 (${result.profile}): ${result.score >= 0 ? "+" : ""}${result.score.toFixed(4)}`);
+        dinoDialog();
+      } catch (error) {
+        toast(error.message, true);
+        runBtn.disabled = !info.available;
+        runBtn.textContent = "Run AI screen";
+      }
+    };
+
+    parts.push(
+      el("label", { class: "field" }, "Target crop to test (questioned, or a known crop for a leave-one-out check)", qSelect),
+      el("div", { class: "dino-known-head" },
+        el("span", {}, "Reference (known) crops ", countSpan),
+        el("div", { class: "ops" },
+          el("button", { class: "btn small", type: "button", text: "All knowns",
+            onclick: () => { draft.known = S.crops.filter((c) => roleOf(c) === "known" && c.crop_id !== draft.questioned).map((c) => c.crop_id); renderKnownBoxes(); } }),
+          el("button", { class: "btn small", type: "button", text: "Clear",
+            onclick: () => { draft.known = []; renderKnownBoxes(); } }))),
+      knownGrid,
+      el("div", { class: "dino-grid" },
+        el("label", { class: "field" }, "Model profile", profSelect),
+        el("label", { class: "field" }, "Scoring mode", modeSelect)),
+      profDesc,
+      el("div", { class: "dino-controls-row" },
+        el("label", { class: "check" }, offlineBox, "Offline only (use cached weights; never download)"),
+        runBtn));
+  }
+
+  if (ui.dinoHistory.length) {
+    parts.push(dinoResultNode(ui.dinoHistory[0]));
+    if (ui.dinoHistory.length > 1) {
+      const fmt = (v) => (v == null ? "–" : `${v >= 0 ? "+" : ""}${v.toFixed(4)}`);
+      parts.push(
+        el("div", { class: "dino-section-head" },
+          el("h4", { text: `Session runs (${ui.dinoHistory.length})` }),
+          el("button", { class: "btn small", type: "button", text: "Clear history",
+            onclick: () => { ui.dinoHistory = []; renderInspector(); dinoDialog(); } })),
+        el("div", { class: "dino-scroll" },
+          el("table", { class: "pairs" },
+            el("tr", {},
+              el("th", { text: "Target" }), el("th", { text: "Knowns" }), el("th", { text: "Profile" }),
+              el("th", { text: "Mode" }), el("th", { text: "Raw score" }), el("th", { text: "Neural" }), el("th", { text: "LQ" }), el("th", { text: "Hand" })),
+            ...ui.dinoHistory.map((h) => el("tr", {},
+              el("td", { text: h.questioned }),
+              el("td", { text: `${h.known_count} (${h.known.join(", ")})` }),
+              el("td", { text: h.profile }),
+              el("td", { text: h.mode }),
+              el("td", {}, el("strong", { text: fmt(h.score) })),
+              el("td", { text: fmt(h.neural && h.neural.score) }),
+              el("td", { text: fmt(h.line_quality && h.line_quality.score) }),
+              el("td", { text: fmt(h.handcrafted && h.handcrafted.score) }))))));
+    }
+  }
+
+  body.replaceChildren(...parts);
+  if (!$("#dlgDino").open) $("#dlgDino").showModal();
+}
+
 function initActions() {
   document.querySelectorAll(".tabs [data-tab]").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
+  $("#btnDino").onclick = () => dinoDialog();
   $("#btnScore").onclick = () => scoreDialog();
   $("#btnClones").onclick = async () => {
     if (S.crops.length < 2) return toast("Make at least two crops first.", true);

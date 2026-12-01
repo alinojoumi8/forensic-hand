@@ -1,0 +1,461 @@
+"""Unit tests for the optional frozen multi-layer DINOv2 Ink-Patch MaxSim module and CLI.
+
+These tests verify the pure-numpy preprocessing, bidirectional MaxSim math, profile locking,
+hybrid score blending, error handling, and CLI wiring without requiring PyTorch or network access.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from forensic_hand import cli, dino_maxsim, line_quality
+
+
+def _make_signature_image(seed: int = 0, binary: bool = False, speck: bool = False) -> Image.Image:
+    """Create a synthetic signature-like greyscale image with curved strokes on a white background."""
+    rng = np.random.default_rng(seed)
+    img = Image.new("L", (420, 180), color=255)
+    draw = ImageDraw.Draw(img)
+    pts = []
+    for i in range(18):
+        x = 60 + i * 16 + int(rng.integers(-4, 5))
+        y = 90 + int(32 * math.sin(i * 0.7 + seed * 0.3)) + int(rng.integers(-5, 6))
+        pts.append((x, y))
+    ink_val = 0 if binary else 45
+    draw.line(pts, fill=ink_val, width=4)
+    if not binary:
+        # Second lighter stroke to test greyscale preservation
+        draw.line([(70, 115), (320, 75)], fill=115, width=2)
+    if speck:
+        # Single stray dust pixel in top-left corner far from the signature
+        img.putpixel((2, 2), 0)
+    return img
+
+
+def _make_patch_record(
+    profile_name: str,
+    vectors_by_layer: dict[int, np.ndarray],
+    mask: np.ndarray,
+    version: int = dino_maxsim.DINO_FEATURE_VERSION,
+) -> dict:
+    prof = dino_maxsim.get_profile(profile_name)
+    return {
+        "version": version,
+        "profile": profile_name,
+        "backbone": prof.backbone,
+        "resolution": [prof.height, prof.width],
+        "ink_patch_count": int(np.asarray(mask, dtype=bool).sum()),
+        "mask": np.asarray(mask, dtype=bool),
+        "layers": {L: np.asarray(v, dtype=np.float16) for L, v in vectors_by_layer.items()},
+    }
+
+
+def _unit_rows(mat: np.ndarray) -> np.ndarray:
+    arr = np.asarray(mat, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    return arr / np.maximum(norms, 1e-12)
+
+
+# ---------------------------------------------------------------- profiles & preprocessing
+
+
+def test_profiles_contain_light_default_and_flagship():
+    assert dino_maxsim.DEFAULT_PROFILE == "light"
+    assert set(dino_maxsim.PROFILES) == {"light", "flagship"}
+
+    light = dino_maxsim.get_profile("light")
+    assert light.backbone == "dinov2_vitl14_reg"
+    assert (light.height, light.width) == (280, 560)
+    assert light.layers == (14, 16, 17, 19)
+    assert math.isclose(sum(light.layer_weights_equal), 1.0, abs_tol=1e-6)
+    assert math.isclose(sum(light.layer_weights_simplex4), 1.0, abs_tol=1e-6)
+
+    flagship = dino_maxsim.get_profile("flagship")
+    assert flagship.backbone == "dinov2_vitg14_reg"
+    assert (flagship.height, flagship.width) == (280, 560)
+    assert flagship.layers == (25, 27, 29, 31)
+    assert math.isclose(sum(flagship.layer_weights_equal), 1.0, abs_tol=1e-6)
+    assert math.isclose(sum(flagship.layer_weights_simplex4), 1.0, abs_tol=1e-6)
+
+    with pytest.raises(dino_maxsim.DinoError, match="unknown DINOv2 profile"):
+        dino_maxsim.get_profile("nonexistent")
+
+
+def test_otsu_threshold_separates_bimodal_image():
+    arr = np.full((64, 64), 240, dtype=np.uint8)
+    arr[10:30, 10:30] = 30
+    t = dino_maxsim.otsu_threshold(arr)
+    assert 30 <= t < 240
+
+
+def test_prep_otsu_greyscale_binary_and_speck_resistance():
+    grey_img = _make_signature_image(seed=1, binary=False, speck=False)
+    out = dino_maxsim.prep_otsu(grey_img)
+    assert out.shape == (280, 560)
+    assert out.dtype == np.uint8
+    # Pure white background preserved, greyscale ink preserved
+    assert out.max() == 255
+    assert out.min() < 100
+    assert (out == 255).mean() > 0.5
+
+    # Pure 0/255 binary scan (BHSig260 style) must still detect ink cleanly
+    bin_img = _make_signature_image(seed=2, binary=True, speck=False)
+    out_bin = dino_maxsim.prep_otsu(bin_img)
+    assert out_bin.shape == (280, 560)
+    assert (out_bin < 200).sum() > 200
+
+    # Stray corner dust speck should be ignored by [0.5, 99.5] percentile crop
+    speck_img = _make_signature_image(seed=1, binary=False, speck=True)
+    out_speck = dino_maxsim.prep_otsu(speck_img)
+    assert np.allclose(out.astype(np.float32), out_speck.astype(np.float32), atol=4.0)
+
+    # Non-multiple of 14 rejected
+    with pytest.raises(dino_maxsim.DinoError, match="multiples of 14"):
+        dino_maxsim.prep_otsu(grey_img, height=281, width=560)
+
+
+def test_patch_ink_density_values_and_validation():
+    white = np.full((280, 560), 255, dtype=np.uint8)
+    dens_white = dino_maxsim.patch_ink_density(white)
+    assert dens_white.shape == (20 * 40,)
+    assert float(dens_white.max()) == 0.0
+
+    block = white.copy()
+    block[0:14, 0:14] = 0
+    dens_block = dino_maxsim.patch_ink_density(block)
+    assert math.isclose(float(dens_block[0]), 1.0, abs_tol=1e-6)
+    assert float(dens_block[1:].max()) == 0.0
+
+    with pytest.raises(dino_maxsim.DinoError, match="not divisible"):
+        dino_maxsim.patch_ink_density(np.zeros((15, 28), dtype=np.uint8))
+
+
+# ---------------------------------------------------------------- MaxSim & comparison math
+
+
+def test_symmetric_maxsim_distance_properties():
+    p_a = _unit_rows(np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
+    mask_all = np.array([True, True, True])
+    assert math.isclose(
+        dino_maxsim.symmetric_maxsim_distance(p_a, mask_all, p_a, mask_all), 0.0, abs_tol=1e-6
+    )
+
+    # Orthogonal valid patches -> cosine 0 -> distance 1.0
+    p_b = _unit_rows(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    mask_a = np.array([True, False, False])  # selects [1, 0, 0]
+    mask_b = np.array([True, False, False])  # selects [0, 0, 1]
+    assert math.isclose(
+        dino_maxsim.symmetric_maxsim_distance(p_a, mask_a, p_b, mask_b), 1.0, abs_tol=1e-6
+    )
+
+    # Masked-out padding patch containing garbage must be ignored completely
+    p_a_pad = np.vstack([p_a[:1], np.array([[999.0, -999.0, 999.0]], dtype=np.float32)])
+    mask_pad = np.array([True, False])
+    assert math.isclose(
+        dino_maxsim.symmetric_maxsim_distance(p_a_pad, mask_pad, p_a_pad, mask_pad), 0.0, abs_tol=1e-6
+    )
+
+    with pytest.raises(dino_maxsim.DinoError, match="zero ink-bearing patches"):
+        dino_maxsim.symmetric_maxsim_distance(p_a, np.array([False, False, False]), p_a, mask_all)
+
+
+@pytest.mark.parametrize("profile_name", ["light", "flagship"])
+def test_compare_math_and_profiles(profile_name: str):
+    prof = dino_maxsim.get_profile(profile_name)
+    mask = np.array([True, True, False])
+
+    # Three knowns clustered tightly around e0/e1, questioned either very close or orthogonal (forgery)
+    k_vecs = [
+        _unit_rows([[1.0, 0.05, 0.0], [0.05, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        _unit_rows([[1.0, 0.00, 0.05], [0.0, 1.0, 0.05], [0.0, 0.0, 1.0]]),
+        _unit_rows([[0.99, 0.08, 0.0], [0.08, 0.99, 0.0], [0.0, 0.0, 1.0]]),
+    ]
+    q_genuine_vec = _unit_rows([[1.0, 0.03, 0.02], [0.03, 1.0, 0.02], [0.0, 0.0, 1.0]])
+    q_forgery_vec = _unit_rows([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+
+    knowns = [
+        _make_patch_record(profile_name, {L: kv for L in prof.layers}, mask)
+        for kv in k_vecs
+    ]
+    q_gen = _make_patch_record(profile_name, {L: q_genuine_vec for L in prof.layers}, mask)
+    q_frg = _make_patch_record(profile_name, {L: q_forgery_vec for L in prof.layers}, mask)
+
+    res_gen = dino_maxsim.compare(q_gen, knowns, min_known=3, layer_weights="equal")
+    res_frg = dino_maxsim.compare(q_frg, knowns, min_known=3, layer_weights="equal")
+
+    assert res_gen["profile"] == profile_name
+    assert res_gen["backbone"] == prof.backbone
+    assert res_gen["known_count"] == 3
+    assert set(res_gen["layers"]) == {f"L{L}" for L in prof.layers}
+    assert res_gen["score"] > res_frg["score"]
+    # Forgery is far orthogonal -> clamped to -LOG_RATIO_LIMIT
+    assert math.isclose(res_frg["score"], -dino_maxsim.LOG_RATIO_LIMIT, abs_tol=1e-5)
+
+    # simplex4 and custom dict weights work and produce finite scores
+    res_s4 = dino_maxsim.compare(q_gen, knowns, min_known=3, layer_weights="simplex4")
+    assert math.isfinite(res_s4["score"])
+    custom = {prof.layers[0]: 1.0, **{L: 0.0 for L in prof.layers[1:]}}
+    res_custom = dino_maxsim.compare(q_gen, knowns, min_known=3, layer_weights=custom)
+    assert math.isclose(
+        res_custom["score"], -res_custom["layers"][f"L{prof.layers[0]}"]["log_ratio"], abs_tol=1e-4
+    )
+
+
+def test_compare_validation_errors():
+    prof = dino_maxsim.get_profile("light")
+    mask = np.array([True, True])
+    vec = _unit_rows([[1.0, 0.0], [0.0, 1.0]])
+    rec = _make_patch_record("light", {L: vec for L in prof.layers}, mask)
+
+    with pytest.raises(dino_maxsim.DinoError, match="needs 3 or more"):
+        dino_maxsim.compare(rec, [rec, rec], min_known=3)
+
+    bad_ver = _make_patch_record("light", {L: vec for L in prof.layers}, mask, version=99)
+    with pytest.raises(dino_maxsim.DinoError, match="version 99"):
+        dino_maxsim.compare(bad_ver, [rec, rec, rec], min_known=3)
+
+    flag_prof = dino_maxsim.get_profile("flagship")
+    flag_rec = _make_patch_record("flagship", {L: vec for L in flag_prof.layers}, mask)
+    with pytest.raises(dino_maxsim.DinoError, match="profile mismatch"):
+        dino_maxsim.compare(rec, [rec, rec, flag_rec], min_known=3)
+
+    with pytest.raises(dino_maxsim.DinoError, match="sum to 1.0"):
+        dino_maxsim.compare(rec, [rec, rec, rec], min_known=3, layer_weights={L: 0.5 for L in prof.layers})
+
+
+def test_blend_scores_and_fallback():
+    score, mode = dino_maxsim.blend_scores(0.20, -0.40, nn_weight=0.85)
+    assert mode == "hybrid"
+    assert math.isclose(score, 0.85 * 0.20 + 0.15 * (-0.40), abs_tol=1e-6)
+
+    fb_score, fb_mode = dino_maxsim.blend_scores(0.20, None, nn_weight=0.85)
+    assert fb_mode == "neural-only-fallback"
+    assert math.isclose(fb_score, 0.20, abs_tol=1e-6)
+
+    with pytest.raises(dino_maxsim.DinoError, match="between 0 and 1"):
+        dino_maxsim.blend_scores(0.2, 0.1, nn_weight=1.5)
+
+
+# ---------------------------------------------------------------- high-level compare_images & CLI (mocked scorer)
+
+
+class _StubScorer:
+    """Fast deterministic stub mimicking DinoScorer without PyTorch."""
+
+    def __init__(self, profile: str = "light", device: str = "cpu") -> None:
+        self.profile = dino_maxsim.get_profile(profile)
+        self.device = device
+
+    def features_batch(self, imgs: list[Image.Image], batch_size: int = 16) -> list[dict]:
+        recs = []
+        for idx, im in enumerate(imgs):
+            arr = dino_maxsim.prep_otsu(im, height=self.profile.height, width=self.profile.width)
+            dens = dino_maxsim.patch_ink_density(arr)
+            # Construct deterministic normalized 4-D patch embeddings derived from image ink stats
+            mean_d = float(dens.mean())
+            std_d = float(dens.std())
+            base = _unit_rows([
+                [1.0, mean_d * 4.0 + 0.01 * idx, std_d * 2.0, 0.1],
+                [0.1, 1.0, mean_d * 3.0, std_d * 2.0 + 0.01 * idx],
+            ])
+            recs.append(
+                _make_patch_record(
+                    self.profile.name,
+                    {L: base for L in self.profile.layers},
+                    np.array([True, True]),
+                )
+            )
+        return recs
+
+
+def test_compare_images_hybrid_neural_and_blank_fallback():
+    q_img = _make_signature_image(seed=10)
+    k_imgs = [_make_signature_image(seed=11 + i) for i in range(3)]
+    scorer = _StubScorer(profile="light")
+
+    res_hybrid = dino_maxsim.compare_images(q_img, k_imgs, scorer=scorer, mode="hybrid", min_known=3)
+    assert res_hybrid["mode"] == "hybrid"
+    assert res_hybrid["aggregation"] == "mix3"
+    assert res_hybrid["profile"] == "light"
+    assert res_hybrid["backbone"] == "dinov2_vitl14_reg"
+    assert res_hybrid["handcrafted"] is not None
+    assert res_hybrid["line_quality"] is not None
+    assert math.isclose(res_hybrid["nn_weight"], 0.70)
+    assert res_hybrid["weights"] == {"neural": 0.7, "handcrafted": 0.1, "line_quality": 0.2}
+    assert math.isclose(res_hybrid["neural"]["layers"]["L14"]["weight"], 0.25, abs_tol=1e-5)
+    expected = (
+        0.70 * res_hybrid["neural"]["score"]
+        + 0.10 * res_hybrid["handcrafted"]["score"]
+        + 0.20 * res_hybrid["line_quality"]["score"]
+    )
+    assert math.isclose(res_hybrid["score"], expected, abs_tol=1e-5)
+
+    # Flagship hybrid defaults to locked simplex4 layer weights
+    flag_res = dino_maxsim.compare_images(q_img, k_imgs, scorer=_StubScorer(profile="flagship"), mode="hybrid", min_known=3)
+    assert math.isclose(flag_res["neural"]["layers"]["L25"]["weight"], 0.654, abs_tol=1e-5)
+    assert math.isclose(flag_res["neural"]["layers"]["L31"]["weight"], 0.0, abs_tol=1e-5)
+
+    # Custom nn_weight splits remaining share 1:2 (handcrafted:line_quality)
+    res_custom_w = dino_maxsim.compare_images(q_img, k_imgs, scorer=scorer, mode="hybrid", min_known=3, nn_weight=0.85)
+    assert math.isclose(res_custom_w["weights"]["neural"], 0.85, abs_tol=1e-6)
+    assert math.isclose(res_custom_w["weights"]["handcrafted"], 0.05, abs_tol=1e-6)
+    assert math.isclose(res_custom_w["weights"]["line_quality"], 0.10, abs_tol=1e-6)
+
+    res_neural = dino_maxsim.compare_images(q_img, k_imgs, scorer=scorer, mode="neural", min_known=3)
+    assert res_neural["mode"] == "neural"
+    assert res_neural["handcrafted"] is None
+    assert res_neural["line_quality"] is None
+    assert res_neural["score"] == res_neural["neural"]["score"]
+
+    # Blank questioned image -> both non-neural extractors return None -> graceful neural-only-fallback
+    blank = Image.new("L", (300, 120), color=255)
+    res_fb = dino_maxsim.compare_images(blank, k_imgs, scorer=scorer, mode="hybrid", min_known=3)
+    assert res_fb["mode"] == "neural-only-fallback"
+    assert res_fb["handcrafted"] is None
+    assert res_fb["line_quality"] is None
+    assert res_fb["nn_weight"] == 1.0
+
+
+def test_maxsim_aggregations_and_order_invariance():
+    prof = dino_maxsim.get_profile("light")
+    rng = np.random.default_rng(7)
+    mask = np.array([True, True, True, False])
+    k_recs = [
+        _make_patch_record("light", {L: _unit_rows(rng.normal(size=(4, 8))) for L in prof.layers}, mask)
+        for _ in range(4)
+    ]
+    q_rec = _make_patch_record("light", {L: _unit_rows(rng.normal(size=(4, 8))) for L in prof.layers}, mask)
+
+    # Reordering knowns must yield identical scores for every aggregation
+    perm = [k_recs[2], k_recs[0], k_recs[3], k_recs[1]]
+    for agg in dino_maxsim.AGGREGATIONS:
+        r1 = dino_maxsim.compare(q_rec, k_recs, min_known=2, aggregation=agg)
+        r2 = dino_maxsim.compare(q_rec, perm, min_known=2, aggregation=agg)
+        assert r1["aggregation"] == agg
+        assert math.isclose(r1["score"], r2["score"], abs_tol=1e-5)
+
+    # Edge case: K=2 knowns works cleanly for mix3, min2, and union_bi
+    r_k2 = dino_maxsim.compare(q_rec, k_recs[:2], min_known=2, aggregation="mix3")
+    assert math.isfinite(r_k2["score"])
+
+    with pytest.raises(dino_maxsim.DinoError, match="unknown MaxSim aggregation"):
+        dino_maxsim.compare(q_rec, k_recs, min_known=2, aggregation="bad_agg")
+
+
+def test_blend_v2_scores_fallbacks_and_validation():
+    sc, mode, w = dino_maxsim.blend_v2_scores(0.20, -0.40, 0.10)
+    assert mode == "hybrid"
+    assert w == {"neural": 0.7, "handcrafted": 0.1, "line_quality": 0.2}
+    assert math.isclose(sc, 0.70 * 0.20 + 0.10 * (-0.40) + 0.20 * 0.10, abs_tol=1e-6)
+
+    # Handcrafted missing -> full 0.30 non-neural share goes to line_quality
+    sc_no_h, mode_no_h, w_no_h = dino_maxsim.blend_v2_scores(0.20, None, 0.10)
+    assert mode_no_h == "hybrid"
+    assert w_no_h == {"neural": 0.7, "handcrafted": 0.0, "line_quality": 0.3}
+    assert math.isclose(sc_no_h, 0.70 * 0.20 + 0.30 * 0.10, abs_tol=1e-6)
+
+    # Both missing -> neural-only-fallback
+    sc_none, mode_none, w_none = dino_maxsim.blend_v2_scores(0.20, None, None)
+    assert mode_none == "neural-only-fallback"
+    assert w_none == {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0}
+    assert math.isclose(sc_none, 0.20, abs_tol=1e-6)
+
+    with pytest.raises(dino_maxsim.DinoError, match="sum to 1.0"):
+        dino_maxsim.blend_v2_scores(0.1, 0.1, 0.1, nn_weight=0.5, hand_weight=0.1, lq_weight=0.1)
+
+
+def test_line_quality_loop_geometry_and_features():
+    # Synthetic square hole vs elongated slit hole: exact O(runs) run-length CCL check
+    sq = np.zeros((60, 60), dtype=np.bool_)
+    sq[10:50, 10:50] = True
+    sq[18:42, 18:42] = False  # 24x24 square hole -> area=576, perim=96
+    area_sq, elong_sq = line_quality._loop_geometry(sq, width_px=2.0)
+
+    slit = np.zeros((60, 60), dtype=np.bool_)
+    slit[10:50, 10:50] = True
+    slit[26:34, 14:46] = False  # 8x32 narrow slit -> much higher non-circularity
+    area_slit, elong_slit = line_quality._loop_geometry(slit, width_px=2.0)
+    assert area_sq > math.log(0.01)
+    assert elong_slit > elong_sq
+
+    # Full 12-feature extraction & comparison on greyscale + binary + blank images
+    k_imgs = [_make_signature_image(seed=30 + i) for i in range(4)]
+    q_same = _make_signature_image(seed=34)
+    k_feats = [line_quality.features(im) for im in k_imgs]
+    q_feat = line_quality.features(q_same)
+    assert all(f is not None for f in k_feats) and q_feat is not None
+    assert set(q_feat["values"]) == set(line_quality.FEATURES)
+
+    res = line_quality.compare(q_feat, k_feats, min_known=3)
+    res_perm = line_quality.compare(q_feat, [k_feats[2], k_feats[0], k_feats[3], k_feats[1]], min_known=3)
+    assert math.isclose(res["score"], res_perm["score"], abs_tol=1e-6)
+    assert set(res["features"]) == set(line_quality.FEATURES)
+
+    # Pure 0/255 binary scan works cleanly
+    bin_feat = line_quality.features(_make_signature_image(seed=40, binary=True))
+    assert bin_feat is not None and bin_feat["is_binary"] is True
+
+    # Blank image returns None
+    assert line_quality.features(Image.new("L", (200, 100), color=255)) is None
+
+    with pytest.raises(line_quality.LineQualityError, match="needs 3 or more"):
+        line_quality.compare(q_feat, k_feats[:2], min_known=3)
+
+
+def test_cli_list_profiles_and_validation(capsys):
+    rc = cli.main(["dino-score", "--list-profiles"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "light (default): dinov2_vitl14_reg" in out
+    assert "flagship: dinov2_vitg14_reg" in out
+
+    rc_missing = cli.main(["dino-score"])
+    err = capsys.readouterr().err
+    assert rc_missing == 2
+    assert "--questioned" in err
+
+
+def test_cli_dino_score_json_and_missing_torch_message(tmp_path: Path, capsys):
+    q_path = tmp_path / "q.png"
+    k_paths = [tmp_path / f"k{i}.png" for i in range(3)]
+    _make_signature_image(seed=20).save(q_path)
+    for i, p in enumerate(k_paths):
+        _make_signature_image(seed=21 + i).save(p)
+
+    with mock.patch.object(
+        dino_maxsim, "DinoScorer", side_effect=lambda profile, **kw: _StubScorer(profile=profile)
+    ):
+        rc = cli.main([
+            "dino-score",
+            "--questioned", str(q_path),
+            "--known", *[str(p) for p in k_paths],
+            "--min-known", "3",
+            "--profile", "flagship",
+            "--json",
+        ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["profile"] == "flagship"
+    assert payload["backbone"] == "dinov2_vitg14_reg"
+    assert payload["mode"] == "hybrid"
+    assert "Not a likelihood ratio" in payload["status"]
+
+    # Missing PyTorch yields a clean plain-English DinoError (exit code 2)
+    with mock.patch.dict(sys.modules, {"torch": None}):
+        rc_no_torch = cli.main([
+            "dino-score",
+            "--questioned", str(q_path),
+            "--known", *[str(p) for p in k_paths],
+            "--min-known", "3",
+        ])
+    err = capsys.readouterr().err
+    assert rc_no_torch == 2
+    assert "forensic-hand[ml]" in err

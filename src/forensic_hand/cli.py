@@ -12,6 +12,11 @@ from .case import Case, CaseError
 from .checks import run_checks
 from .config import DEFAULTS
 from .datasets import PRESETS, USES, DatasetError
+from .dino_maxsim import AGGREGATIONS as DINO_AGGREGATIONS
+from .dino_maxsim import DEFAULT_AGGREGATION as DINO_DEFAULT_AGGREGATION
+from .dino_maxsim import DEFAULT_PROFILE as DINO_DEFAULT_PROFILE
+from .dino_maxsim import PROFILES as DINO_PROFILES
+from .dino_maxsim import DinoError
 from .export import ExportError, export_case
 from .findings import count_levels
 from .ledger import LedgerError
@@ -450,11 +455,14 @@ def cmd_serve(args) -> int:
     from .server import address, create_server
 
     try:
-        server = create_server(args.case, port=args.port)
-    except OSError as exc:
-        raise CaseError(f"the workbench could not start on port {args.port}: {exc}") from exc
+        server = create_server(args.case, port=args.port, host=args.host)
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"the workbench could not start on {args.host}:{args.port}: {exc}") from exc
     url = address(server)
-    _say("Workbench running on this computer only. Keep this window open; press Ctrl+C to stop.")
+    if args.host == "127.0.0.1":
+        _say("Workbench running on this computer only. Keep this window open; press Ctrl+C to stop.")
+    else:
+        _say("Workbench listening on 0.0.0.0 (for container port forwarding). Keep the host port bound to 127.0.0.1 only.")
     _say(f"Open: {url}")
     _say("The address holds a one-time key. Do not share it.")
     sys.stdout.flush()   # show the address at once, also when the output is not a terminal
@@ -466,6 +474,74 @@ def cmd_serve(args) -> int:
         _say("Workbench stopped.")
     finally:
         server.server_close()
+    return 0
+
+
+def cmd_dino_score(args) -> int:
+    import json
+    from PIL import Image
+    from . import dino_maxsim, weights as wt
+
+    if args.list_profiles:
+        for name, prof in dino_maxsim.PROFILES.items():
+            tag = " (default)" if name == dino_maxsim.DEFAULT_PROFILE else ""
+            _say(f"{name}{tag}: {prof.backbone} ({prof.params_millions}M) @ {prof.height}x{prof.width}, "
+                 f"layers={list(prof.layers)} — {prof.description}")
+        return 0
+
+    if not args.questioned or not args.known:
+        raise DinoError("give --questioned FILE and --known FILE... (or use --list-profiles)")
+
+    hand_weights = None
+    if args.weights:
+        loaded = wt.load(args.weights)
+        hand_weights = loaded["weights"]
+
+    def _load_img(path_str: str) -> Image.Image:
+        path = Path(path_str)
+        if not path.is_file():
+            raise DinoError(f"signature image not found: {path}")
+        with Image.open(path) as im:
+            im.load()
+            return im.copy()
+
+    q_img = _load_img(args.questioned)
+    k_imgs = [_load_img(p) for p in args.known]
+    scorer = dino_maxsim.DinoScorer(
+        profile=args.profile,
+        device=args.device,
+        weights_dir=args.weights_dir,
+        local_only=args.local_only,
+    )
+    res = dino_maxsim.compare_images(
+        q_img,
+        k_imgs,
+        scorer=scorer,
+        mode=args.mode,
+        min_known=args.min_known,
+        nn_weight=args.nn_weight,
+        hand_weights=hand_weights,
+        aggregation=args.aggregation,
+    )
+    if args.json:
+        _say(json.dumps(res, indent=2))
+        return 0
+
+    w = res.get("weights") or {}
+    _say(f"DINOv2 MaxSim raw score: {res['score']:+.4f}  (mode: {res['mode']}, agg: {res.get('aggregation', 'mix3')}, "
+         f"profile: {res['profile']} / {res['backbone']} on {res['device']})")
+    _say(f"  Neural MaxSim score:   {res['neural']['score']:+.4f}  (knowns: {res['neural']['known_count']}, weight: {w.get('neural', 1.0):.0%})")
+    if res.get("line_quality") is not None:
+        lq = res["line_quality"]
+        _say(f"  Native Line-Quality:   {lq['score']:+.4f}  (12 micro-kinematics, weight: {w.get('line_quality', 0.0):.0%})")
+        worst = sorted(lq["features"].items(), key=lambda kv: kv[1]["score"])[:3]
+        cues = ", ".join(f"{k}={v['score']:+.2f}" for k, v in worst)
+        _say(f"    most divergent cues: {cues}")
+    if res["handcrafted"] is not None:
+        _say(f"  Handcrafted 12-group:  {res['handcrafted']['score']:+.4f}  (weight: {w.get('handcrafted', 0.0):.0%})")
+    for lname, info in res["neural"]["layers"].items():
+        _say(f"    {lname}: dist={info['distance']:.4f}  spread={info['spread']:.4f}  log_ratio={info['log_ratio']:+.4f}  weight={info['weight']:.4f}")
+    _say(f"Notice: {res['status']}")
     return 0
 
 
@@ -558,6 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("serve", help="open the workbench in your browser (this computer only)")
     p.add_argument("case")
+    p.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1",
+                   help="listen address (default: 127.0.0.1; use 0.0.0.0 only inside a container with a 127.0.0.1 port map)")
     p.add_argument("--port", type=int, default=0, help="port number (default: a free port)")
     p.add_argument("--no-browser", action="store_true", help="print the address but do not open a browser")
     p.set_defaults(func=cmd_serve)
@@ -696,6 +774,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--questioned", required=True, metavar="CROP", help="crop of the questioned signature, e.g. C1")
     p.add_argument("--known", nargs="+", required=True, metavar="CROP", help="crops of known signatures")
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser(
+        "dino-score",
+        help="raw research score using frozen multi-layer DINOv2 Ink-Patch MaxSim (optional [ml] extra)",
+    )
+    p.add_argument("--questioned", metavar="FILE", help="image file of the questioned signature crop")
+    p.add_argument("--known", nargs="+", metavar="FILE", help="image files of known signature crops")
+    p.add_argument("--profile", default=DINO_DEFAULT_PROFILE, choices=sorted(DINO_PROFILES),
+                   help="model profile: light (DINOv2-Large 304M, default) or flagship (DINOv2-Giant 1.1B)")
+    p.add_argument("--mode", default="hybrid", choices=["hybrid", "neural"],
+                   help="hybrid (70%% DINOv2 + 20%% line-quality + 10%% handcrafted, default) or neural (100%% DINOv2)")
+    p.add_argument("--aggregation", default=DINO_DEFAULT_AGGREGATION, choices=list(DINO_AGGREGATIONS),
+                   help="MaxSim known aggregation: mix3 (default), mean, union_bi, or min2")
+    p.add_argument("--nn-weight", type=float, default=None,
+                   help="override hybrid neural blend weight in [0, 1] (default: 0.70)")
+    p.add_argument("--weights", help="optional handcrafted weights JSON (fhand weights) for hybrid mode")
+    p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
+                   help="minimum known signatures required (default: %(default)s)")
+    p.add_argument("--device", default="auto", help="compute device: auto, cuda, mps, or cpu (default: %(default)s)")
+    p.add_argument("--weights-dir", help="folder to cache/load DINOv2 model weights (sets TORCH_HOME)")
+    p.add_argument("--local-only", action="store_true",
+                   help="refuse network downloads; require weights to already exist locally")
+    p.add_argument("--list-profiles", action="store_true", help="show available DINOv2 profiles and exit")
+    p.add_argument("--json", action="store_true", help="print full JSON output")
+    p.set_defaults(func=cmd_dino_score)
     return parser
 
 
@@ -711,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (CaseError, ExportError, LedgerError, DatasetError, CalibrationError, PreregError, ReleaseError,
-            WeightsError) as exc:
+            WeightsError, DinoError) as exc:
         _error(str(exc))
         return 2
     except SealError as exc:

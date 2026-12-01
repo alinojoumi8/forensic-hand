@@ -8,13 +8,14 @@ a new file is removed again, so the case never holds a file that the ledger does
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import math
 
 from PIL import Image
 
-from . import calibrate, clones, exhibit, pages, release, writer
+from . import calibrate, clones, dino_maxsim, exhibit, pages, release, writer
 from .case import CaseError, _clean, clean_text
 from .config import DEFAULTS
 from .findings import finding
@@ -22,6 +23,12 @@ from .store import StoreError, store_bytes
 
 MAX_PANELS = 12
 _ID_LIMIT = 40
+DINO_MIN_KNOWN = 2
+DINO_RECOMMENDED_KNOWN = DEFAULTS["score_min_known"]
+DINO_INTERPRETATION_GUIDE = (
+    "0.00 means as close to the known crops as they are to each other; "
+    "positive is closer than typical writer variation; negative is farther away."
+)
 
 
 def _record(case, kind: str, data: dict, stored: dict) -> dict:
@@ -498,3 +505,143 @@ def run_score(case, questioned, known, release_id=None, config: dict | None = No
         }
         case.ledger.append("score.computed", data)
         return data
+
+
+# ---------------------------------------------------------------- DINOv2 research screen (read-only)
+
+
+def dino_status() -> dict:
+    """Availability and locked profile metadata for the optional DINOv2 research screen."""
+    ordered_names = [
+        dino_maxsim.DEFAULT_PROFILE,
+        *[name for name in sorted(dino_maxsim.PROFILES) if name != dino_maxsim.DEFAULT_PROFILE],
+    ]
+    profiles = []
+    for name in ordered_names:
+        prof = dino_maxsim.PROFILES[name]
+        profiles.append({
+            "name": prof.name,
+            "backbone": prof.backbone,
+            "params_millions": prof.params_millions,
+            "resolution": [prof.height, prof.width],
+            "layers": list(prof.layers),
+            "hybrid_nn_weight": prof.hybrid_nn_weight,
+            "hybrid_hand_weight": prof.hybrid_hand_weight,
+            "hybrid_lq_weight": prof.hybrid_lq_weight,
+            "description": prof.description,
+        })
+    return {
+        "available": importlib.util.find_spec("torch") is not None,
+        "default_profile": dino_maxsim.DEFAULT_PROFILE,
+        "default_aggregation": dino_maxsim.DEFAULT_AGGREGATION,
+        "aggregations": list(dino_maxsim.AGGREGATIONS),
+        "min_known": DINO_MIN_KNOWN,
+        "recommended_known": DINO_RECOMMENDED_KNOWN,
+        "profiles": profiles,
+        "install_hint": "pip install -e '.[ml]' (or uv sync --extra ml)",
+        "status": dino_maxsim.RAW_SCORE_STATUS,
+    }
+
+
+def run_dino_screen(
+    case,
+    questioned,
+    known,
+    *,
+    profile: str | None = None,
+    mode: str = "hybrid",
+    nn_weight: float | None = None,
+    scorer: dino_maxsim.DinoScorer | None = None,
+    device: str = "auto",
+    weights_dir=None,
+    local_only: bool = False,
+    config: dict | None = None,
+) -> dict:
+    """Read-only DINOv2 Ink-Patch MaxSim research screen on ledger-verified case crops.
+
+    Does NOT write to the case ledger and does NOT produce a calibrated likelihood ratio.
+    """
+    if not isinstance(questioned, str) or not questioned:
+        raise CaseError("choose a questioned crop to screen")
+    if not isinstance(known, list) or len(known) < DINO_MIN_KNOWN:
+        raise CaseError(f"choose at least {DINO_MIN_KNOWN} known crops for the DINOv2 screen")
+    if any(not isinstance(cid, str) or not cid for cid in known):
+        raise CaseError("each known crop must be a valid crop id")
+
+    prof_name = dino_maxsim.DEFAULT_PROFILE if profile is None else profile
+    if not isinstance(prof_name, str):
+        raise CaseError("profile must be 'light' or 'flagship'")
+    dino_maxsim.get_profile(prof_name)
+
+    if not isinstance(mode, str) or mode not in ("hybrid", "neural"):
+        raise CaseError("mode must be 'hybrid' or 'neural'")
+    if nn_weight is not None:
+        nn_weight = _number(nn_weight, "nn_weight", 0.0, 1.0)
+    if not isinstance(local_only, bool):
+        raise CaseError("local_only must be true or false")
+
+    ids = [questioned, *known]
+    if len(set(ids)) != len(ids):
+        raise CaseError("each crop may be used only once in a screen")
+
+    state = case.state()
+    crops = {cid: _crop(state, cid) for cid in ids}
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            if _overlap(crops[a], crops[b]):
+                raise CaseError(f"{a} and {b} share the same area of a page")
+
+    warnings: list[str] = []
+    if len(known) < DINO_RECOMMENDED_KNOWN:
+        warnings.append(
+            f"Benchmarked with {DINO_RECOMMENDED_KNOWN} or more known signatures "
+            f"(using {len(known)}); fewer knowns increase score variance."
+        )
+    q_role = _evidence(state, crops[questioned]["evidence_id"])["role"]
+    if q_role != "questioned":
+        warnings.append(
+            f"Target crop {questioned} comes from a {q_role} item "
+            "(useful as a leave-one-out sanity check, not a questioned-signature test)."
+        )
+    non_known = [
+        cid for cid in known
+        if _evidence(state, crops[cid]["evidence_id"])["role"] != "known"
+    ]
+    if non_known:
+        warnings.append(f"Reference crop(s) {', '.join(non_known)} come from non-known items.")
+
+    # Load crops through crop_image() so every crop's SHA-256 is verified against the ledger.
+    q_img = crop_image(case, crops[questioned])
+    k_imgs = [crop_image(case, crops[cid]) for cid in known]
+
+    active_scorer = scorer
+    if active_scorer is None:
+        active_scorer = dino_maxsim.DinoScorer(
+            profile=prof_name,
+            device=device,
+            weights_dir=weights_dir,
+            local_only=local_only,
+        )
+    elif active_scorer.profile.name != prof_name:
+        raise CaseError(
+            f"scorer profile mismatch: expected '{prof_name}' but got '{active_scorer.profile.name}'"
+        )
+
+    res = dino_maxsim.compare_images(
+        q_img,
+        k_imgs,
+        scorer=active_scorer,
+        mode=mode,
+        cfg=config or DEFAULTS,
+        min_known=DINO_MIN_KNOWN,
+        nn_weight=nn_weight,
+    )
+    return {
+        "questioned": questioned,
+        "known": list(known),
+        "known_count": len(known),
+        **res,
+        "warnings": warnings,
+        "recorded_in_ledger": False,
+        "interpretation_guide": DINO_INTERPRETATION_GUIDE,
+    }
