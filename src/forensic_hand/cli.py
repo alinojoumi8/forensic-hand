@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import math
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +14,11 @@ from .case import Case, CaseError
 from .checks import run_checks
 from .config import DEFAULTS
 from .datasets import PRESETS, USES, DatasetError
+from .dino_maxsim import AGGREGATIONS as DINO_AGGREGATIONS
+from .dino_maxsim import DEFAULT_AGGREGATION as DINO_DEFAULT_AGGREGATION
+from .dino_maxsim import DEFAULT_PROFILE as DINO_DEFAULT_PROFILE
+from .dino_maxsim import PROFILES as DINO_PROFILES
+from .dino_maxsim import DinoError
 from .export import ExportError, export_case
 from .findings import count_levels
 from .ledger import LedgerError
@@ -154,6 +161,10 @@ def cmd_dataset_verify(args) -> int:
     data = manifest.data
     _say(f"Dataset: {data['title']}{' (synthetic)' if data['synthetic'] else ''}")
     _say(f"Licence: {data['license']['class']}: {data['license']['name']}")
+    perm = data["license"].get("permission")
+    if perm:
+        _say(f"Permission: {', '.join(perm['uses'])} (written permission from {perm['granted_by']}, "
+             f"dated {perm['date']}; kept: {perm['reference']})")
     _say(f"Items:   {len(manifest.items)} from {len({i['writer_id'] for i in manifest.items})} writer(s)")
     _say(f"Consent: {'required, ' + str(len(data['consent']['records'])) + ' record(s)' if data['consent']['required'] else 'not required'}")
     for problem in problems:
@@ -199,6 +210,20 @@ def cmd_dataset_import(args) -> int:
         _say("Dry run: nothing was written.")
     else:
         _say(f"Manifest: {out}")
+    return 0
+
+
+def cmd_dataset_permit(args) -> int:
+    from .datasets import add_permission, license_uses
+
+    data = add_permission(args.manifest, args.uses, granted_by=args.granted_by, date=args.date,
+                          reference=args.reference, out=args.out)
+    _say(f"Permission recorded: {', '.join(data['license']['permission']['uses'])} "
+         f"(from {args.granted_by}, dated {args.date})")
+    _say(f"The licence now allows: {', '.join(u for u in USES if u in license_uses(data))}")
+    _say(f"New manifest: {args.out}")
+    _say("The old manifest is not changed. Use the new one, and keep the written permission where the record "
+         "says.")
     return 0
 
 
@@ -432,11 +457,14 @@ def cmd_serve(args) -> int:
     from .server import address, create_server
 
     try:
-        server = create_server(args.case, port=args.port)
-    except OSError as exc:
-        raise CaseError(f"the workbench could not start on port {args.port}: {exc}") from exc
+        server = create_server(args.case, port=args.port, host=args.host)
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"the workbench could not start on {args.host}:{args.port}: {exc}") from exc
     url = address(server)
-    _say("Workbench running on this computer only. Keep this window open; press Ctrl+C to stop.")
+    if args.host == "127.0.0.1":
+        _say("Workbench running on this computer only. Keep this window open; press Ctrl+C to stop.")
+    else:
+        _say("Workbench listening on 0.0.0.0 (for container port forwarding). Keep the host port bound to 127.0.0.1 only.")
     _say(f"Open: {url}")
     _say("The address holds a one-time key. Do not share it.")
     sys.stdout.flush()   # show the address at once, also when the output is not a terminal
@@ -448,6 +476,127 @@ def cmd_serve(args) -> int:
         _say("Workbench stopped.")
     finally:
         server.server_close()
+    return 0
+
+
+def cmd_dino_score(args) -> int:
+    import json
+    from PIL import Image
+    from . import dino_maxsim, weights as wt
+
+    if args.list_profiles:
+        for name, prof in dino_maxsim.PROFILES.items():
+            tag = " (default)" if name == dino_maxsim.DEFAULT_PROFILE else ""
+            _say(f"{name}{tag}: {prof.backbone} ({prof.params_millions}M) @ {prof.height}x{prof.width}, "
+                 f"layers={list(prof.layers)} — {prof.description}")
+        return 0
+
+    if not args.questioned or not args.known:
+        raise DinoError("give --questioned FILE and --known FILE... (or use --list-profiles)")
+
+    if args.min_known < 2:
+        raise DinoError(f"--min-known must be 2 or more (got {args.min_known})")
+    if args.nn_weight is not None and (
+        not math.isfinite(args.nn_weight) or not 0.0 <= args.nn_weight <= 1.0
+    ):
+        raise DinoError(f"--nn-weight must be a finite number between 0 and 1 (got {args.nn_weight})")
+    if len(args.known) < args.min_known:
+        raise DinoError(f"the score needs {args.min_known} or more distinct known signatures; it has {len(args.known)}")
+    max_knowns = 50
+    if len(args.known) > max_knowns:
+        raise DinoError(f"too many known signatures ({len(args.known)}); maximum is {max_knowns}")
+
+    # Reject repeated file identities (including symlinks/hardlinks) before decoding images.
+    seen_files: list[Path] = []
+    q_path = Path(args.questioned)
+    try:
+        if not q_path.is_file():
+            raise DinoError(f"signature image not found: {q_path}")
+        seen_files.append(q_path.resolve())
+        for k_str in args.known:
+            kp = Path(k_str)
+            if not kp.is_file():
+                raise DinoError(f"signature image not found: {kp}")
+            k_res = kp.resolve()
+            if any(os.path.samefile(k_res, prev) for prev in seen_files):
+                raise DinoError(f"duplicate signature image path supplied: {kp}; each reference must be a distinct file")
+            seen_files.append(k_res)
+    except DinoError:
+        raise
+    except OSError as exc:
+        raise DinoError(f"cannot access signature image during input check: {exc}") from exc
+
+    hand_weights = None
+    if args.weights:
+        loaded = wt.load_weights(args.weights)
+        hand_weights = loaded["weights"]
+
+    max_total_bytes = dino_maxsim.MAX_DECODED_BYTES
+    retained_bytes = 0
+
+    def _load_img(path_str: str) -> Image.Image:
+        nonlocal retained_bytes
+        path = Path(path_str)
+        if not path.is_file():
+            raise DinoError(f"signature image not found: {path}")
+        try:
+            with Image.open(path) as im:
+                w_px, h_px = im.size
+                img_bytes = dino_maxsim.estimate_decoded_bytes(w_px, h_px, im.mode)
+                # Account for temporary decode + copy peak alongside already-retained images.
+                if retained_bytes + 2 * img_bytes > max_total_bytes:
+                    limit_mb = max_total_bytes // (1024 * 1024)
+                    raise DinoError(
+                        f"cumulative decoded image memory exceeds {limit_mb} MiB budget at {path}; "
+                        "crop signatures tightly or compare fewer references at once"
+                    )
+                im.load()
+                copied = im.copy()
+                retained_bytes += dino_maxsim.estimate_decoded_bytes(copied.width, copied.height, copied.mode)
+                return copied
+        except DinoError:
+            raise
+        except Exception as exc:
+            raise DinoError(f"cannot read signature image {path}: {exc}") from exc
+
+    q_img = _load_img(args.questioned)
+    k_imgs = [_load_img(p) for p in args.known]
+    scorer = dino_maxsim.DinoScorer(
+        profile=args.profile,
+        device=args.device,
+        weights_dir=args.weights_dir,
+        local_only=True,
+    )
+    res = dino_maxsim.compare_images(
+        q_img,
+        k_imgs,
+        scorer=scorer,
+        mode=args.mode,
+        min_known=args.min_known,
+        nn_weight=args.nn_weight,
+        hand_weights=hand_weights,
+        aggregation=args.aggregation,
+    )
+    if args.json:
+        _say(json.dumps(res, indent=2))
+        return 0
+
+    w = res.get("weights") or {}
+    _say(f"DINOv2 MaxSim raw score: {res['score']:+.4f}  (mode: {res['mode']}, agg: {res.get('aggregation', 'mix3')}, "
+         f"profile: {res['profile']} / {res['backbone']} on {res['device']})")
+    _say(f"  Neural MaxSim score:   {res['neural']['score']:+.4f}  (knowns: {res['neural']['known_count']}, weight: {w.get('neural', 1.0):.0%})")
+    if res.get("line_quality") is not None:
+        lq = res["line_quality"]
+        res_note = f"<= {lq.get('max_dim_px', 900)} px, {lq.get('resampled_count', 0)} resampled"
+        _say(f"  Line-Quality (12):     {lq['score']:+.4f}  ({res_note}, weight: {w.get('line_quality', 0.0):.0%})")
+        worst = sorted(lq["features"].items(), key=lambda kv: kv[1]["score"])[:3]
+        cues = ", ".join(f"{k}={v['score']:+.2f}" for k, v in worst)
+        _say(f"    most divergent cues: {cues}")
+    if res["handcrafted"] is not None:
+        _say(f"  Handcrafted 12-group:  {res['handcrafted']['score']:+.4f}  (weight: {w.get('handcrafted', 0.0):.0%})")
+    for lname, info in res["neural"]["layers"].items():
+        _say(f"    {lname}: dist={info['distance']:.4f}  spread={info['spread']:.4f}  log_ratio={info['log_ratio']:+.4f}  weight={info['weight']:.4f}")
+    _say(f"Notice: {res['status']}")
     return 0
 
 
@@ -540,6 +689,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("serve", help="open the workbench in your browser (this computer only)")
     p.add_argument("case")
+    p.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1",
+                   help="listen address (default: 127.0.0.1; use 0.0.0.0 only inside a container with a 127.0.0.1 port map)")
     p.add_argument("--port", type=int, default=0, help="port number (default: a free port)")
     p.add_argument("--no-browser", action="store_true", help="print the address but do not open a browser")
     p.set_defaults(func=cmd_serve)
@@ -588,6 +739,16 @@ def build_parser() -> argparse.ArgumentParser:
                                  "(default: manifest.json in the folder)")
     q.add_argument("--dry-run", action="store_true", help="show what matches; write nothing")
     q.set_defaults(func=cmd_dataset_import)
+    q = dsub.add_parser("permit", help="record a written permission from the rights holder for more uses")
+    q.add_argument("manifest")
+    q.add_argument("--uses", nargs="+", required=True, choices=list(USES), help="the uses the permission adds")
+    q.add_argument("--granted-by", required=True, help="who gave the permission (the rights holder)")
+    q.add_argument("--date", required=True, help="the date of the permission, YYYY-MM-DD")
+    q.add_argument("--reference", required=True,
+                   help="where the written permission is kept (for example: the email, its date and sender)")
+    q.add_argument("--out", required=True, help="the new manifest, in the same folder (an old file is never "
+                                                "replaced)")
+    q.set_defaults(func=cmd_dataset_permit)
     q = dsub.add_parser("split", help="split a collection into a fit group and a test group of writers (Stage 4)")
     q.add_argument("manifest")
     q.add_argument("--seed", type=int, required=True,
@@ -668,6 +829,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--questioned", required=True, metavar="CROP", help="crop of the questioned signature, e.g. C1")
     p.add_argument("--known", nargs="+", required=True, metavar="CROP", help="crops of known signatures")
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser(
+        "dino-score",
+        help="raw research score using frozen multi-layer DINOv2 Ink-Patch MaxSim (optional [ml] extra)",
+    )
+    p.add_argument("--questioned", metavar="FILE", help="image file of the questioned signature crop")
+    p.add_argument("--known", nargs="+", metavar="FILE", help="image files of known signature crops")
+    p.add_argument("--profile", default=DINO_DEFAULT_PROFILE, choices=sorted(DINO_PROFILES),
+                   help="model profile: light (DINOv2-Large 304M, default) or flagship (DINOv2-Giant 1.1B)")
+    p.add_argument("--mode", default="hybrid", choices=["hybrid", "neural"],
+                   help="hybrid (70%% DINOv2 + 20%% line-quality + 10%% handcrafted, default) or neural (100%% DINOv2)")
+    p.add_argument("--aggregation", default=DINO_DEFAULT_AGGREGATION, choices=list(DINO_AGGREGATIONS),
+                   help="MaxSim known aggregation: mix3 (default), mean, union_bi, or min2")
+    p.add_argument("--nn-weight", type=float, default=None,
+                   help="override hybrid neural blend weight in [0, 1] (default: 0.70)")
+    p.add_argument("--weights", help="optional handcrafted weights JSON (fhand weights) for hybrid mode")
+    p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
+                   help="minimum known signatures required (default: %(default)s)")
+    p.add_argument("--device", default="auto", help="compute device: auto, cuda, mps, or cpu (default: %(default)s)")
+    p.add_argument("--weights-dir", help="folder holding local DINOv2 hub repo and checkpoints")
+    p.add_argument("--local-only", action="store_true",
+                   help="strictly offline mode (always enabled; kept for CLI compatibility)")
+    p.add_argument("--list-profiles", action="store_true", help="show available DINOv2 profiles and exit")
+    p.add_argument("--json", action="store_true", help="print full JSON output")
+    p.set_defaults(func=cmd_dino_score)
     return parser
 
 
@@ -683,7 +869,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (CaseError, ExportError, LedgerError, DatasetError, CalibrationError, PreregError, ReleaseError,
-            WeightsError) as exc:
+            WeightsError, DinoError) as exc:
         _error(str(exc))
         return 2
     except SealError as exc:

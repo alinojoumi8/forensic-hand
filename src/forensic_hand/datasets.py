@@ -5,6 +5,8 @@ Rules
 - The licence decides what the data may be used for. Research-only data (for example most
   academic signature sets) may be used for internal benchmarks only: never to calibrate, train
   or publish results of a commercial tool. Data with an unknown licence is not used at all.
+- A written permission from the rights holder can add uses (license.permission): it names the
+  uses it adds, who gave it, its date, and where the written permission is kept (dataset permit).
 - When a dataset needs consent, each item must point to a consent record that covers the use
   and is not withdrawn. Other items are left out, and the count is reported.
 """
@@ -12,6 +14,7 @@ Rules
 from __future__ import annotations
 
 import csv
+import datetime
 import hashlib
 import json
 import math
@@ -31,8 +34,10 @@ LICENSE_USES = {
     "research-only": {"benchmark"},
     "unknown": set(),
 }
+PERMISSION_KEYS = ("uses", "granted_by", "date", "reference")
 KINDS = {"genuine", "forgery-skilled", "forgery-random", "disguised", "copy", "other"}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,120}$")
 
 
@@ -89,6 +94,32 @@ def _check_item(item, seen: set) -> None:
             raise DatasetError(f"{item_id}: {key} must be a non-empty text")
 
 
+def _check_permission(perm) -> None:
+    """A permission names the uses it adds, who gave it, its date (YYYY-MM-DD) and where it is kept."""
+    if not isinstance(perm, dict) or set(perm) != set(PERMISSION_KEYS):
+        raise DatasetError("the permission needs exactly these fields: " + ", ".join(PERMISSION_KEYS))
+    uses = perm["uses"]
+    if (not isinstance(uses, list) or not uses or len(set(map(str, uses))) != len(uses)
+            or any(u not in USES for u in uses)):
+        raise DatasetError(f"the permission needs a list of uses, each once, from: {', '.join(USES)}")
+    for key in ("granted_by", "reference"):
+        if not isinstance(perm[key], str) or not perm[key].strip():
+            raise DatasetError(f"the permission needs a text for {key}")
+    date = perm["date"]
+    try:
+        ok = isinstance(date, str) and bool(_DATE.match(date)) and bool(datetime.date.fromisoformat(date))
+    except ValueError:
+        ok = False
+    if not ok:
+        raise DatasetError(f"the permission date must be a real date written YYYY-MM-DD: {date!r}")
+
+
+def license_uses(data: dict) -> set:
+    """The uses that the licence allows, with the uses that a written permission adds."""
+    lic = data["license"]
+    return LICENSE_USES[lic["class"]] | set(lic.get("permission", {}).get("uses", []))
+
+
 def check_manifest(data) -> None:
     if not isinstance(data, dict) or data.get("format") != FORMAT or data.get("version") != VERSION:
         raise DatasetError("this is not a forensic-hand dataset manifest (version 1)")
@@ -97,6 +128,8 @@ def check_manifest(data) -> None:
     lic = data.get("license")
     if not isinstance(lic, dict) or lic.get("class") not in LICENSE_USES or not isinstance(lic.get("name"), str):
         raise DatasetError(f"the licence needs a name and a class: {', '.join(LICENSE_USES)}")
+    if "permission" in lic:
+        _check_permission(lic["permission"])
     consent = data.get("consent")
     if not isinstance(consent, dict) or not isinstance(consent.get("records"), list):
         raise DatasetError("the manifest needs a consent section (it can be empty)")
@@ -204,9 +237,42 @@ def require_use(manifest: Manifest, purpose: str) -> None:
     if purpose not in USES:
         raise DatasetError(f"the purpose must be one of: {', '.join(USES)}")
     lic = manifest.data["license"]
-    if purpose not in LICENSE_USES[lic["class"]]:
+    if purpose not in license_uses(manifest.data):
+        perm = lic.get("permission")
+        more = (f"; its written permission adds only: {', '.join(perm['uses'])}" if perm else
+                "; a written permission from the rights holder can add a use (dataset permit)")
         raise DatasetError(f"the licence of '{manifest.data['title']}' ({lic['class']}: {lic['name']}) "
-                           f"does not allow this use: {purpose}")
+                           f"does not allow this use: {purpose}{more}")
+
+
+def add_permission(path, uses, granted_by: str, date: str, reference: str, out) -> dict:
+    """Write a new manifest, beside the old one, whose licence records a written permission for more uses.
+
+    The old manifest is not changed: results made with it still name its hash. Nothing else changes.
+    """
+    source = load_manifest(path)
+    out = Path(out)
+    if out.resolve().parent != source.folder.resolve():
+        raise DatasetError("save the new manifest in the same folder as the old one, so that it finds the "
+                           f"pictures: {out}")
+    lic = source.data["license"]
+    if "permission" in lic:
+        raise DatasetError(f"'{source.data['title']}' has a written permission already; to record another, "
+                           "start from the manifest without one")
+    permission = {"uses": list(uses), "granted_by": str(granted_by).strip(), "date": str(date).strip(),
+                  "reference": str(reference).strip()}
+    data = {**source.data, "license": {**lic, "permission": permission}}
+    check_manifest(data)
+    try:
+        out.touch(exist_ok=False)          # claims the name; never replaces a file
+    except FileExistsError as exc:
+        raise DatasetError(f"the file exists already; choose a new name: {out}") from exc
+    try:
+        save_manifest(data, out)
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
+    return data
 
 
 def usable_items(manifest: Manifest, purpose: str) -> tuple[list[dict], dict]:
@@ -521,7 +587,7 @@ def split_manifest(path, seed: int, test_share: float = 0.5, fit_out=None, test_
     summary = {"source": str(source.path), "source_manifest_sha256": source.manifest_sha256, "seed": seed,
                "test_share": test_share, "method": method, "forced": forced, "left_out": left_out,
                "share_note": share_note, "people_in_both_groups": both, "license_class": lic,
-               "license_allows": {p: p in LICENSE_USES[lic] for p in purposes.values()}}
+               "license_allows": {p: p in license_uses(source.data) for p in purposes.values()}}
     if train_share > 0:
         summary["train_share"] = train_share
     for g in groups:

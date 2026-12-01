@@ -188,6 +188,16 @@ A screen is only useful when its error rates are known. Stage 3 measures them.
   `--tasks` runs only the chosen tasks. The copy check compares every pair of signatures of a writer, so on a
   large set it is slow; a public set has no digital copies, so it measures only false alarms there.
 
+- **A written permission** from the rights holder can allow more than the licence does (for example, to
+  train on a research-only set). `dataset permit` records it in a new manifest, beside the old one: the uses
+  it adds, who gave it, its date, and where the written permission is kept. The tool then allows those uses,
+  and no others. Each calibration and weights file that uses the set records the permission too. Keep the
+  written permission: the record only says where it is.
+
+```powershell
+.\.venv\Scripts\fhand.exe dataset permit D:\data\set\manifest.json --uses train --granted-by "the rights holder of the set" --date 2027-01-15 --reference "approval email of 2027-01-15, kept with the validation records" --out D:\data\set\manifest-permitted.json
+```
+
 - **Synthetic results are not error rates on real casework.** The dossier says so. To collect real,
   consented data, see `docs/validation/collection-protocol.md`.
 
@@ -230,6 +240,7 @@ and the workbench Score button says **Locked**.
 | `fhand dataset verify MANIFEST` | Check every file of a dataset against its manifest |
 | `fhand dataset build FOLDER --csv items.csv ...` | Make a manifest for a real collection |
 | `fhand dataset import FOLDER --preset cedar\|bhsig260 (or --pattern ...) ...` | Make a manifest from file names (public sets) |
+| `fhand dataset permit MANIFEST --uses train --granted-by WHO --date YYYY-MM-DD --reference WHERE --out FILE` | Record a written permission from the rights holder for more uses |
 | `fhand dataset split MANIFEST --seed N [--test-share 0.5] [--train-share 0.25] [--dry-run]` | Split a collection into a fit group and a test group of writers (and a train group) |
 | `fhand validate MANIFEST --out FOLDER [--tasks ...] [--calibration FILE] [--weights FILE]` | Measure the screens (and the LRs of a calibration) and write a validation dossier |
 | `fhand weights MANIFEST --propositions skilled-forgery\|other-writer --out FILE` | Learn one weight for each measure group of the writer score |
