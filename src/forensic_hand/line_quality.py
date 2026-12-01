@@ -133,8 +133,9 @@ def soft_ink_field(img: Image.Image) -> tuple[np.ndarray, np.ndarray, bool]:
 
     inv = np.clip(255.0 - delta, 0.0, 255.0)
     t_otsu = _otsu_threshold(inv)
-    core_thresh = max(255.0 - t_otsu, med_n + 4.0 * noise_sigma)
-    core = delta > core_thresh
+    otsu_delta = 255.0 - t_otsu
+    noise_gate = med_n + 4.0 * noise_sigma
+    core = (delta >= otsu_delta) & (delta > noise_gate)
     if int(core.sum()) < 15:
         core = delta > (med_n + 2.5 * noise_sigma)
 

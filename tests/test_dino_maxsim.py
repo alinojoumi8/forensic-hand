@@ -770,3 +770,22 @@ def test_pass3_light_paper_transparent_rgba_pillow_bytes_and_cli_guards(tmp_path
         "--known", str(k0_path), str(k0_path), "--min-known", "2",
     ])
     assert rc_dup == 2 and "duplicate" in capsys.readouterr().err
+
+    # 5. Explicit 100% neural blend in hybrid mode skips optional feature extractors & reports 'hybrid-neural'
+    q_im = _make_signature_image(seed=72)
+    k_ims = [_make_signature_image(seed=73 + i) for i in range(3)]
+    with mock.patch.object(line_quality, "features", side_effect=AssertionError("must skip line_quality")):
+        res_100 = dino_maxsim.compare_images(
+            q_im, k_ims, scorer=_StubScorer(profile="light"), mode="hybrid", min_known=3, nn_weight=1.0
+        )
+    assert res_100["mode"] == "hybrid-neural"
+    assert res_100["weights"] == {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0}
+    assert res_100["handcrafted"] is None and res_100["line_quality"] is None
+
+    # 6. Partial nested hub/checkpoints must not hide a complete direct layout under weights_dir
+    partial_dir = tmp_path / "partial_nested"
+    (partial_dir / "hub" / "checkpoints").mkdir(parents=True)  # partial nested (no repo, no ckpt)
+    (partial_dir / "facebookresearch_dinov2_main").mkdir(parents=True)
+    (partial_dir / "checkpoints").mkdir(parents=True)
+    (partial_dir / "checkpoints" / "dinov2_vitl14_reg4_pretrain.pth").write_bytes(b"ok")
+    assert dino_maxsim._resolve_hub_dir(None, partial_dir, "dinov2_vitl14_reg4_pretrain.pth") == partial_dir

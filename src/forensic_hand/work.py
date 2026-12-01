@@ -113,7 +113,7 @@ def add_crop(case, evidence_id, page, box, label=None, dpi=None) -> dict:
         return _record(case, "crop.created", data, stored)
 
 
-def crop_image(case, crop: dict) -> Image.Image:
+def crop_image(case, crop: dict, *, max_decoded_bytes: int | None = None) -> Image.Image:
     """The picture of a crop, only if its file still has the hash that the ledger recorded."""
     try:
         data = (case.path / crop["file"]).read_bytes()
@@ -123,6 +123,15 @@ def crop_image(case, crop: dict) -> Image.Image:
         raise CaseError(f"crop {crop['crop_id']}: its file was changed (its hash does not match the ledger). "
                         "Run: fhand verify <case>")
     with Image.open(io.BytesIO(data)) as img:
+        if max_decoded_bytes is not None:
+            w_px, h_px = img.size
+            header_bytes = dino_maxsim.estimate_decoded_bytes(w_px, h_px, img.mode)
+            if 2 * header_bytes > max_decoded_bytes:
+                limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)
+                raise CaseError(
+                    f"selected crops exceed the {limit_mb} MiB decoded-image budget at {crop['crop_id']}; "
+                    "use tighter signature crops or fewer references at once"
+                )
         img.load()
         return img.copy()
 
@@ -633,11 +642,12 @@ def run_dino_screen(
         warnings.append(f"Reference crop(s) {', '.join(non_known)} come from non-known items.")
 
     # Load crops through crop_image() so every crop's SHA-256 is verified against the ledger
-    # before decoding, while tracking actual decoded bytes against the same memory budget.
+    # and its verified header is checked against the remaining memory budget BEFORE decoding.
     actual_retained = 0
     loaded_imgs: list[Image.Image] = []
     for cid in ids:
-        im = crop_image(case, crops[cid])
+        remaining = DINO_MAX_DECODED_BYTES - actual_retained
+        im = crop_image(case, crops[cid], max_decoded_bytes=remaining)
         im_bytes = dino_maxsim.estimate_decoded_bytes(im.width, im.height, im.mode)
         if actual_retained + 2 * im_bytes > DINO_MAX_DECODED_BYTES:
             limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)

@@ -41,6 +41,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -198,9 +199,17 @@ def prep_otsu(img: Image.Image, height: int = 280, width: int = 560) -> np.ndarr
     """Grey ink on pure white paper, speck-resistant [0.5, 99.5] crop, 1:2 canvas, bicubic resize."""
     if height % PATCH_SIZE != 0 or width % PATCH_SIZE != 0:
         raise DinoError(f"height ({height}) and width ({width}) must be multiples of {PATCH_SIZE}")
-    g = on_white(img).convert("L")
-    if max(g.size) > 1400:
-        g.thumbnail((1400, 1400), Image.Resampling.BILINEAR)
+    # Avoid a 4x RGB intermediate buffer when input is already 8-bit grayscale without transparency.
+    if img.mode == "L" and "transparency" not in img.info:
+        if max(img.size) > 1400:
+            g = img.copy()
+            g.thumbnail((1400, 1400), Image.Resampling.BILINEAR)
+        else:
+            g = img
+    else:
+        g = on_white(img).convert("L")
+        if max(g.size) > 1400:
+            g.thumbnail((1400, 1400), Image.Resampling.BILINEAR)
     a = np.asarray(g, dtype=np.float32)
 
     t = otsu_threshold(a)
@@ -478,6 +487,9 @@ def blend_v2_scores(
     w_nn = nn_weight
     w_h = hand_weight if hand_score is not None else 0.0
     w_lq = lq_weight if lq_score is not None else 0.0
+    if hand_weight == 0.0 and lq_weight == 0.0:
+        eff = {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0}
+        return round(float(nn_score), 6), "hybrid-neural", eff
     if w_h == 0.0 and w_lq == 0.0:
         eff = {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0}
         return round(float(nn_score), 6), "neural-only-fallback", eff
@@ -546,8 +558,24 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_HUB_LOAD_LOCK = threading.Lock()
+
+
+def _has_complete_hub_layout(candidate: Path, checkpoint_filename: str | None = None) -> bool:
+    """Return True if candidate holds a local DINOv2 hub repo AND checkpoints (or requested checkpoint)."""
+    if not candidate.is_dir():
+        return False
+    has_repo = any(d.is_dir() for d in candidate.glob("facebookresearch_dinov2_*"))
+    if not has_repo:
+        return False
+    ckpt_dir = candidate / "checkpoints"
+    if checkpoint_filename:
+        return (ckpt_dir / checkpoint_filename).is_file()
+    return ckpt_dir.is_dir()
+
+
 def _has_hub_artifacts(candidate: Path) -> bool:
-    """Return True if candidate holds a local DINOv2 hub repo or checkpoints directory."""
+    """Return True if candidate holds any local DINOv2 hub repo or checkpoints directory."""
     if not candidate.is_dir():
         return False
     if (candidate / "checkpoints").is_dir():
@@ -555,15 +583,24 @@ def _has_hub_artifacts(candidate: Path) -> bool:
     return any(d.is_dir() for d in candidate.glob("facebookresearch_dinov2_*"))
 
 
-def _resolve_hub_dir(torch_mod, weights_dir: Path | None) -> Path:
+def _resolve_hub_dir(
+    torch_mod,
+    weights_dir: Path | None,
+    checkpoint_filename: str | None = None,
+) -> Path:
     """Resolve the Torch Hub directory without reading/mutating process-global TORCH_HOME.
 
-    Supports both TORCH_HOME-style layouts (``weights_dir/hub/...``) and direct hub layouts
-    (``weights_dir/checkpoints/...``) without letting an empty ``hub/`` hide provisioned artifacts.
+    Prefers a complete layout (repo + requested checkpoint) nested under ``weights_dir/hub``
+    first, falling back to a complete direct layout under ``weights_dir`` so neither an empty
+    ``hub/`` nor a partial nested directory hides provisioned artifacts.
     """
     if weights_dir is not None:
         wd = Path(weights_dir)
         hub_sub = wd / "hub"
+        if _has_complete_hub_layout(hub_sub, checkpoint_filename):
+            return hub_sub
+        if _has_complete_hub_layout(wd, checkpoint_filename):
+            return wd
         if _has_hub_artifacts(hub_sub):
             return hub_sub
         if _has_hub_artifacts(wd):
@@ -686,7 +723,7 @@ class DinoScorer:
 
     def _locate_local_artifacts(self, torch_mod) -> tuple[Path, Path, str, int, str]:
         """Locate and verify local DINOv2 Python source tree and canonical checkpoint presence."""
-        hub_dir = _resolve_hub_dir(torch_mod, self._weights_dir)
+        hub_dir = _resolve_hub_dir(torch_mod, self._weights_dir, self.profile.checkpoint_filename)
         cands = sorted(d for d in hub_dir.glob("facebookresearch_dinov2_*") if d.is_dir())
         local_repo = next((d for d in cands if d.name == "facebookresearch_dinov2_main"), cands[0] if cands else None)
         if local_repo is None:
@@ -743,9 +780,11 @@ class DinoScorer:
             local_repo, ckpt_path, _, _, _ = self._locate_local_artifacts(torch)
 
             # Verify and load the canonical checkpoint from one open file handle AND stage
-            # an isolated read-only .py-only source snapshot so neither path replacement nor
-            # stale .pyc bytecode can execute unverified code or weights.
+            # an isolated read-only .py-only source snapshot under a process-wide lock so
+            # concurrent loads cannot collide on sys.stdout / sys.dont_write_bytecode and
+            # in-place modifications during load are detected via fstat.
             with ckpt_path.open("rb") as fh:
+                st_before = os.fstat(fh.fileno())
                 h = hashlib.sha256()
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
@@ -756,23 +795,29 @@ class DinoScorer:
                         f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
                     )
 
-                with _verified_source_snapshot(local_repo, EXPECTED_DINOV2_REPO_TREE_SHA256) as (
-                    snap_dir,
-                    repo_tree_sha,
-                    py_count,
-                    hubconf_sha,
-                ):
-                    # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
-                    with contextlib.redirect_stdout(sys.stderr):
-                        model = torch.hub.load(
-                            str(snap_dir),
-                            self.profile.backbone,
-                            source="local",
-                            pretrained=False,
-                            verbose=False,
-                        )
+                with _HUB_LOAD_LOCK:
+                    with _verified_source_snapshot(local_repo, EXPECTED_DINOV2_REPO_TREE_SHA256) as (
+                        snap_dir,
+                        repo_tree_sha,
+                        py_count,
+                        hubconf_sha,
+                    ):
+                        # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
+                        with contextlib.redirect_stdout(sys.stderr):
+                            model = torch.hub.load(
+                                str(snap_dir),
+                                self.profile.backbone,
+                                source="local",
+                                pretrained=False,
+                                verbose=False,
+                            )
                 fh.seek(0)
                 state = torch.load(fh, map_location="cpu", weights_only=True)
+                st_after = os.fstat(fh.fileno())
+                if (st_after.st_size, st_after.st_mtime_ns) != (st_before.st_size, st_before.st_mtime_ns):
+                    raise DinoError(
+                        f"checkpoint file '{ckpt_path.name}' was modified while loading; refusing unverified weights"
+                    )
 
             model.load_state_dict(state, strict=True)
             for param in model.parameters():
@@ -934,32 +979,8 @@ def compare_images(
             "status": RAW_SCORE_STATUS,
         }
 
-    # Hybrid v2 mode: compute handcrafted 12-group + native 12-feature line-quality alongside neural MaxSim.
-    q_hand = writer.features(questioned_img, cfg_use)
-    k_hands = [writer.features(im, cfg_use) for im in known_imgs]
-    valid_k_hands = [h for h in k_hands if h is not None]
-    hand_res = None
-    hand_score = None
-    if q_hand is not None and len(valid_k_hands) >= k_min:
-        try:
-            hand_res = writer.compare(q_hand, valid_k_hands, min_known=k_min, weights=hand_weights)
-            hand_score = hand_res["score"]
-        except writer.ScoreError:
-            hand_res = None
-
-    q_lq = line_quality.features(questioned_img)
-    k_lqs = [line_quality.features(im) for im in known_imgs]
-    valid_k_lqs = [x for x in k_lqs if x is not None]
-    lq_res = None
-    lq_score = None
-    if q_lq is not None and len(valid_k_lqs) >= k_min:
-        try:
-            lq_res = line_quality.compare(q_lq, valid_k_lqs, min_known=k_min)
-            lq_score = lq_res["score"]
-        except line_quality.LineQualityError:
-            lq_res = None
-
-    # Resolve blend weights: default 70/10/20; if caller overrides nn_weight alone, split remainder 1:2 (hand:lq).
+    # Resolve & validate hybrid blend weights BEFORE extracting optional non-neural components
+    # so zero-weight components (e.g. --mode hybrid --nn-weight 1.0) are skipped cleanly.
     p = scorer.profile
     if nn_weight is None and hand_weight is None and lq_weight is None:
         w_nn, w_h, w_lq = p.hybrid_nn_weight, p.hybrid_hand_weight, p.hybrid_lq_weight
@@ -973,6 +994,38 @@ def compare_images(
         w_nn = p.hybrid_nn_weight if nn_weight is None else float(nn_weight)
         w_h = p.hybrid_hand_weight if hand_weight is None else float(hand_weight)
         w_lq = p.hybrid_lq_weight if lq_weight is None else float(lq_weight)
+
+    for w_name, w_val in (("nn_weight", w_nn), ("hand_weight", w_h), ("lq_weight", w_lq)):
+        if not math.isfinite(w_val) or not (0.0 <= w_val <= 1.0):
+            raise DinoError(f"{w_name} must be between 0 and 1 (got {w_val})")
+    if abs((w_nn + w_h + w_lq) - 1.0) > 1e-4:
+        raise DinoError(f"hybrid blend weights must sum to 1.0 (got {w_nn + w_h + w_lq:.6f})")
+
+    hand_res = None
+    hand_score = None
+    if w_h > 0.0:
+        q_hand = writer.features(questioned_img, cfg_use)
+        k_hands = [writer.features(im, cfg_use) for im in known_imgs]
+        valid_k_hands = [h for h in k_hands if h is not None]
+        if q_hand is not None and len(valid_k_hands) >= k_min:
+            try:
+                hand_res = writer.compare(q_hand, valid_k_hands, min_known=k_min, weights=hand_weights)
+                hand_score = hand_res["score"]
+            except writer.ScoreError:
+                hand_res = None
+
+    lq_res = None
+    lq_score = None
+    if w_lq > 0.0:
+        q_lq = line_quality.features(questioned_img)
+        k_lqs = [line_quality.features(im) for im in known_imgs]
+        valid_k_lqs = [x for x in k_lqs if x is not None]
+        if q_lq is not None and len(valid_k_lqs) >= k_min:
+            try:
+                lq_res = line_quality.compare(q_lq, valid_k_lqs, min_known=k_min)
+                lq_score = lq_res["score"]
+            except line_quality.LineQualityError:
+                lq_res = None
 
     final_score, effective_mode, eff_weights = blend_v2_scores(
         nn_res["score"], hand_score, lq_score, nn_weight=w_nn, hand_weight=w_h, lq_weight=w_lq

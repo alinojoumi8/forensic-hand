@@ -985,10 +985,10 @@ function scoreDialog() {
   if (!$("#dlgScore").open) $("#dlgScore").showModal();
 }
 
-function dinoScoreClass(score) {
-  if (score >= -0.05) return "pos";
-  if (score >= -0.45) return "mid";
-  return "neg";
+function dinoScoreClass(_score) {
+  // Continuous research score with no validated decision cutoffs — avoid implying
+  // pass/fail bands via green/amber categorical styling.
+  return "mono";
 }
 
 function dinoMeterCanvas(score) {
@@ -1163,7 +1163,7 @@ function dinoDialog() {
       knownGrid.replaceChildren(...S.crops.map((c) => {
         const isTarget = c.crop_id === draft.questioned;
         const cb = el("input", {
-          type: "checkbox", value: c.crop_id, disabled: isTarget,
+          type: "checkbox", id: `dinoKnown_${c.crop_id}`, value: c.crop_id, disabled: isTarget,
           onchange: () => {
             if (cb.checked) { if (!draft.known.includes(c.crop_id)) draft.known.push(c.crop_id); }
             else draft.known = draft.known.filter((id) => id !== c.crop_id);
@@ -1209,6 +1209,9 @@ function dinoDialog() {
           local_only: true,
         });
         if (ui.dinoRunId !== runId) return;
+        if (!result || typeof result.score !== "number") {
+          throw new Error("Empty or unreadable score response from workbench.");
+        }
         ui.dinoRunning = false;
         if ((ui.dinoHistoryEpoch || 0) === historyEpoch) {
           ui.dinoHistory.unshift(result);

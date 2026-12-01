@@ -509,17 +509,22 @@ def cmd_dino_score(args) -> int:
     # Reject repeated file identities (including symlinks/hardlinks) before decoding images.
     seen_files: list[Path] = []
     q_path = Path(args.questioned)
-    if not q_path.is_file():
-        raise DinoError(f"signature image not found: {q_path}")
-    seen_files.append(q_path.resolve())
-    for k_str in args.known:
-        kp = Path(k_str)
-        if not kp.is_file():
-            raise DinoError(f"signature image not found: {kp}")
-        k_res = kp.resolve()
-        if any(os.path.samefile(k_res, prev) for prev in seen_files):
-            raise DinoError(f"duplicate signature image path supplied: {kp}; each reference must be a distinct file")
-        seen_files.append(k_res)
+    try:
+        if not q_path.is_file():
+            raise DinoError(f"signature image not found: {q_path}")
+        seen_files.append(q_path.resolve())
+        for k_str in args.known:
+            kp = Path(k_str)
+            if not kp.is_file():
+                raise DinoError(f"signature image not found: {kp}")
+            k_res = kp.resolve()
+            if any(os.path.samefile(k_res, prev) for prev in seen_files):
+                raise DinoError(f"duplicate signature image path supplied: {kp}; each reference must be a distinct file")
+            seen_files.append(k_res)
+    except DinoError:
+        raise
+    except OSError as exc:
+        raise DinoError(f"cannot access signature image during input check: {exc}") from exc
 
     hand_weights = None
     if args.weights:
