@@ -545,6 +545,15 @@ def _calibration_tie(bundle) -> str | None:
         return "its calibration was changed after it was made (the hash does not match)"
     if any(name != made for name in named):
         return "its stamped pass marks or its stamped test name another calibration"
+    cal_ss = calibration.get("score_settings")
+    if cal_ss is not None and not isinstance(cal_ss, dict):
+        return "its calibration holds malformed score settings"
+    cal_dino = cal_ss.get("dino") if isinstance(cal_ss, dict) else None
+    if cal_dino is not None and not isinstance(cal_dino, dict):
+        return "its calibration holds malformed DINOv2 model settings"
+    lr_task = dossier["tasks"]["lr"]
+    if not isinstance(lr_task, dict) or lr_task.get("dino") != cal_dino:
+        return "its stamped test did not use the calibration's DINOv2 model settings"
     return None
 
 
@@ -589,6 +598,53 @@ def _check_scores(root, entries, problems, notes, unchecked, summary, ca_file, o
             if calibration.get("results_sha256") != data.get("calibration_sha256") or \
                     {k: model.get(k) for k in ("a", "b", "lower", "upper")} != data.get("model"):
                 problems.append(f"score {label}: the calibration in the ledger is not the one in its release file")
+                continue
+            cal_ss = calibration.get("score_settings")
+            if cal_ss is not None and not isinstance(cal_ss, dict):
+                problems.append(f"score {label}: its release file holds malformed score settings")
+                continue
+            cal_dino = cal_ss.get("dino") if isinstance(cal_ss, dict) else None
+            if cal_dino is not None and not isinstance(cal_dino, dict):
+                problems.append(f"score {label}: its release file holds malformed DINOv2 settings")
+                continue
+            if cal_dino is not None:
+                if data.get("score_settings") != cal_ss:
+                    problems.append(f"score {label}: the DINOv2 settings in the ledger do not match its release file")
+                    continue
+                cal_bw = cal_dino.get("blend_weights")
+                if not isinstance(cal_bw, dict):
+                    problems.append(f"score {label}: its release file holds malformed DINOv2 blend weights")
+                    continue
+                dino_meta = data.get("dino")
+                artifact = dino_meta.get("artifact") if isinstance(dino_meta, dict) else None
+                if not isinstance(dino_meta, dict) or not isinstance(artifact, dict):
+                    problems.append(
+                        f"score {label}: the ledger is missing DINOv2 provenance for this released calibration"
+                    )
+                    continue
+                expected_mode = (
+                    "neural"
+                    if cal_dino.get("mode") == "neural"
+                    else (
+                        "hybrid-neural"
+                        if cal_bw.get("handcrafted") == 0.0 and cal_bw.get("line_quality") == 0.0
+                        else "hybrid"
+                    )
+                )
+                if (dino_meta.get("profile") != cal_dino.get("profile")
+                        or dino_meta.get("backbone") != cal_dino.get("backbone")
+                        or dino_meta.get("mode") != expected_mode
+                        or dino_meta.get("aggregation") != cal_dino.get("aggregation")
+                        or dino_meta.get("weights") != cal_bw
+                        or artifact.get("checkpoint") != cal_dino.get("checkpoint_filename")
+                        or artifact.get("checkpoint_sha256") != cal_dino.get("checkpoint_sha256")
+                        or artifact.get("repo_py_tree_sha256") != cal_dino.get("repo_py_tree_sha256")):
+                    problems.append(
+                        f"score {label}: the recorded DINOv2 provenance does not match its release file"
+                    )
+                    continue
+            elif data.get("dino") is not None:
+                problems.append(f"score {label}: the ledger records DINOv2 provenance for a non-DINOv2 release")
                 continue
             try:
                 raw_lr = float(model["a"]) * float(data["score"]) + float(model["b"])

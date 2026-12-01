@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import TOOL_NAME, __version__, metrics, writer
+from . import TOOL_NAME, __version__, dino_maxsim, metrics, writer
 from .config import DEFAULTS
 from .datasets import load_manifest, require_use, usable_items, verify
 from .ledger import utc_now
@@ -114,9 +114,20 @@ def bounds(same_log10, diff_log10) -> tuple[float, float]:
 # ---------------------------------------------------------------- the calibration file
 
 def score_settings(cfg: dict) -> dict:
-    """The settings that a score depends on. Learned weights (weights.setting) are part of them."""
+    """The settings that a score depends on. Learned weights and Stage 4 DINOv2 settings are part of them."""
     out = {"feature_version": writer.FEATURE_VERSION, **{k: cfg[k] for k in SCORE_SETTINGS}}
+    dino_cfg = cfg.get("dino")
+    hand_used = True
+    if dino_cfg is not None:
+        try:
+            dino_spec = dino_maxsim.validate_stage4_settings(dino_cfg)
+        except dino_maxsim.DinoError as exc:
+            raise CalibrationError(str(exc)) from exc
+        out["dino"] = dino_spec
+        hand_used = dino_spec["blend_weights"]["handcrafted"] > 0.0
     if cfg.get("writer_weights") is not None:
+        if not hand_used:
+            raise CalibrationError("learned handcrafted --weights cannot be used when the DINOv2 handcrafted blend weight is 0")
         out["writer_weights"] = cfg["writer_weights"]
     return out
 
@@ -161,6 +172,8 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
     cfg = dict(config or DEFAULTS)
     if propositions not in PROPOSITIONS:
         raise CalibrationError(f"the propositions must be one of: {', '.join(PROPOSITIONS)}")
+    # Validate score_settings (including any Stage 4 DINOv2 config & weights compatibility) upfront.
+    locked_settings = score_settings(cfg)
     sets, described, excluded = _load_sets(manifest_paths, "calibrate")
     scores = labelled_scores(sets, cfg, propositions, strata)
     same, diff = scores["same"], scores["diff"]
@@ -190,7 +203,7 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
         "tool": {"name": TOOL_NAME, "version": __version__},
         "propositions": {"id": propositions, **PROPOSITIONS[propositions]},
         "feature_version": writer.FEATURE_VERSION,
-        "score_settings": score_settings(cfg),
+        "score_settings": locked_settings,
         "model": {"formula": "log10 LR = a x score + b, kept between lower and upper",
                   "a": round(a, 6), "b": round(b, 6), "lower": lower, "upper": upper, "ridge": RIDGE},
         "conditions": {"strata": scores["strata"], "known_count": int(cfg["score_min_known"]),
@@ -240,6 +253,11 @@ def check(body) -> None:
             raise CalibrationError("the calibration file was changed after it was made (its hash does not match)")
         model = body["model"]
         float(model["a"]), float(model["b"]), float(model["lower"]), float(model["upper"])
+        ss = body.get("score_settings")
+        if isinstance(ss, dict) and ss.get("dino") is not None:
+            dino_maxsim.validate_stage4_settings(ss["dino"])
+    except dino_maxsim.DinoError as exc:
+        raise CalibrationError(str(exc)) from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise CalibrationError(f"the calibration file is not complete: {exc}") from exc
 

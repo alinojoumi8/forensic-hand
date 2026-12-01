@@ -270,13 +270,37 @@ def cmd_dataset_split(args) -> int:
     return 0
 
 
-def _score_config(args) -> dict:
-    """The config of a writer score: the known count, and the learned weights of --weights, if any."""
+def _score_config(args, calibration: dict | None = None) -> dict:
+    """The config of a writer or Stage 4 DINOv2 score: known count, optional weights, and optional DINOv2 spec."""
     cfg = {**DEFAULTS, "score_min_known": args.min_known}
     if getattr(args, "weights", None):
         from .weights import load_weights, setting
 
         cfg["writer_weights"] = setting(load_weights(args.weights))
+
+    dino_profile = getattr(args, "dino_profile", None)
+    dino_mode = getattr(args, "dino_mode", None)
+    dino_agg = getattr(args, "dino_aggregation", None)
+    dino_nn_w = getattr(args, "dino_nn_weight", None)
+    any_dino_opt = any(v is not None for v in (dino_mode, dino_agg, dino_nn_w))
+
+    if dino_profile is not None:
+        from . import dino_maxsim
+
+        cfg["dino"] = dino_maxsim.stage4_settings(
+            profile=dino_profile,
+            mode=dino_mode or "hybrid",
+            aggregation=dino_agg or DINO_DEFAULT_AGGREGATION,
+            nn_weight=dino_nn_w,
+        )
+    elif any_dino_opt:
+        raise DinoError("give --dino-profile (light or flagship) when setting --dino-mode, --dino-aggregation, or --dino-nn-weight")
+    elif calibration is not None and (calibration.get("score_settings") or {}).get("dino") is not None:
+        cfg["dino"] = calibration["score_settings"]["dino"]
+
+    if cfg.get("dino") is not None:
+        cfg["dino_device"] = getattr(args, "device", "auto") or "auto"
+        cfg["dino_weights_dir"] = getattr(args, "weights_dir", None)
     return cfg
 
 
@@ -325,6 +349,14 @@ def cmd_calibrate(args) -> int:
              "Test it with the same --weights.")
         if body["data"]["weights_writers_overlap"]:
             _say(f"Caution: {len(body['data']['weights_writers_overlap'])} writer(s) also trained the weights.")
+    dino_ss = body["score_settings"].get("dino")
+    if dino_ss:
+        bw = dino_ss["blend_weights"]
+        _say(f"Engine: Frozen DINOv2 MaxSim ({dino_ss['profile']} / {dino_ss['backbone']}, "
+             f"mode={dino_ss['mode']}, agg={dino_ss['aggregation']}, "
+             f"blend={bw['neural']:.0%}/{bw['line_quality']:.0%}/{bw['handcrafted']:.0%})")
+        _say(f"Pinned digests: checkpoint {dino_ss['checkpoint_sha256'][:16]}..., "
+             f"repo tree {dino_ss['repo_py_tree_sha256'][:16]}...")
     if body["status"] == "demo":
         _say("Status: demo (synthetic data). A case can never use it.")
     else:
@@ -344,7 +376,7 @@ def cmd_validate(args) -> int:
     criteria = load_criteria(args.criteria) if args.criteria else None
     dossier = run_validation(args.manifests, purpose=args.purpose, blur_samples=args.blur_samples,
                              jpeg_samples=args.jpeg_samples, calibration=calibration, criteria=criteria,
-                             config=_score_config(args), tasks=args.tasks)
+                             config=_score_config(args, calibration=calibration), tasks=args.tasks)
     path = write_dossier(dossier, args.out)
     tasks = dossier["tasks"]
     if "copy-check" in tasks:
@@ -440,8 +472,12 @@ def cmd_score(args) -> int:
     except OSError as exc:
         raise CaseError(f"the release file cannot be read: {exc}") from exc
     rel = add_release(case, raw)
-    s = run_score(case, args.questioned, args.known, rel["release_id"])
+    s = run_score(case, args.questioned, args.known, rel["release_id"],
+                  device=args.device, weights_dir=args.weights_dir)
     _say(f"Score {s['score_id']}: {s['questioned']} against {', '.join(s['known'])} (release {rel['release_id']})")
+    if s.get("dino"):
+        d = s["dino"]
+        _say(f"Engine: Frozen DINOv2 MaxSim ({d['profile']} / {d['backbone']}, mode={d['mode']}, device={d['device']})")
     _say(f"Hp: {s['propositions']['hp']}")
     _say(f"Hd: {s['propositions']['hd']}")
     bound = " (held at a bound of the test data)" if s["bounded"] else ""
@@ -777,9 +813,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tasks", nargs="+", choices=list(TASKS), metavar="TASK",
                    help=f"run only these tasks: {', '.join(TASKS)} (default: all)")
     p.add_argument("--weights", help="score with these learned weights (the same as the calibration)")
+    p.add_argument("--dino-profile", choices=sorted(DINO_PROFILES),
+                   help="evaluate a Stage 4 Frozen DINOv2 profile (light or flagship)")
+    p.add_argument("--dino-mode", choices=["hybrid", "neural"],
+                   help="DINOv2 scoring mode for Stage 4 validation (default: hybrid)")
+    p.add_argument("--dino-aggregation", choices=list(DINO_AGGREGATIONS),
+                   help="DINOv2 MaxSim aggregation for Stage 4 validation (default: mix3)")
+    p.add_argument("--dino-nn-weight", type=float, default=None,
+                   help="override DINOv2 hybrid neural blend weight in [0, 1]")
+    p.add_argument("--device", default="auto", help="compute device for DINOv2: auto, cuda, mps, or cpu")
+    p.add_argument("--weights-dir", help="folder holding local DINOv2 hub repo and checkpoints")
     p.set_defaults(func=cmd_validate)
 
-    p = sub.add_parser("calibrate", help="fit the writer score to a likelihood ratio (Stage 4)")
+    p = sub.add_parser("calibrate", help="fit the writer or DINOv2 score to a likelihood ratio (Stage 4)")
     p.add_argument("manifests", nargs="+", metavar="MANIFEST")
     p.add_argument("--propositions", required=True, choices=list(PROPOSITIONS),
                    help="what Hd is: a skilled forger, or a random other writer")
@@ -788,6 +834,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
                    help="known signatures per comparison (default: %(default)s)")
     p.add_argument("--weights", help="score with these learned weights (fhand weights)")
+    p.add_argument("--dino-profile", choices=sorted(DINO_PROFILES),
+                   help="calibrate a Stage 4 Frozen DINOv2 profile (light or flagship)")
+    p.add_argument("--dino-mode", choices=["hybrid", "neural"],
+                   help="DINOv2 scoring mode for calibration (default: hybrid)")
+    p.add_argument("--dino-aggregation", choices=list(DINO_AGGREGATIONS),
+                   help="DINOv2 MaxSim aggregation for calibration (default: mix3)")
+    p.add_argument("--dino-nn-weight", type=float, default=None,
+                   help="override DINOv2 hybrid neural blend weight in [0, 1]")
+    p.add_argument("--device", default="auto", help="compute device for DINOv2: auto, cuda, mps, or cpu")
+    p.add_argument("--weights-dir", help="folder holding local DINOv2 hub repo and checkpoints")
     p.set_defaults(func=cmd_calibrate)
 
     p = sub.add_parser("weights", help="learn one weight for each measure group of the writer score (training)")
@@ -828,6 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--release", required=True, help="the release file (fhand release); it is checked again")
     p.add_argument("--questioned", required=True, metavar="CROP", help="crop of the questioned signature, e.g. C1")
     p.add_argument("--known", nargs="+", required=True, metavar="CROP", help="crops of known signatures")
+    p.add_argument("--device", default="auto", help="compute device for a DINOv2 release: auto, cuda, mps, or cpu")
+    p.add_argument("--weights-dir", help="folder holding local DINOv2 hub repo and checkpoints")
     p.set_defaults(func=cmd_score)
 
     p = sub.add_parser(

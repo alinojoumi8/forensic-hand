@@ -25,9 +25,10 @@ Method
 Core forensic-hand stays dependency-light: PyTorch and torchvision are imported lazily only
 when DinoScorer is instantiated (`pip install "forensic-hand[ml]"`).
 
-Status: Research-only raw score. Not a likelihood ratio and not calibrated for casework.
-The existing Stage 4 workflow (fhand prereg / calibrate / validate / release) calibrates and
-releases writer.py only; it does not support DINOv2 calibration or validation.
+Status: Standalone `fhand dino-score` and the Workbench AI screen produce raw research scores
+(not likelihood ratios and not calibrated for casework). To calibrate and release a DINOv2 v2
+profile for casework LRs, run the full pre-registered Stage 4 workflow
+(`fhand calibrate --dino-profile ...` / `prereg` / `stamp-file` / `validate` / `release` / `score`).
 """
 
 from __future__ import annotations
@@ -175,6 +176,135 @@ def get_profile(name: str = DEFAULT_PROFILE) -> DinoProfile:
         valid = ", ".join(sorted(PROFILES))
         raise DinoError(f"unknown DINOv2 profile '{name}'; choose one of: {valid}")
     return PROFILES[name]
+
+
+def resolve_blend_weights(
+    profile: DinoProfile,
+    mode: str = "hybrid",
+    nn_weight: float | None = None,
+    hand_weight: float | None = None,
+    lq_weight: float | None = None,
+) -> tuple[float, float, float]:
+    """Resolve and validate (neural, handcrafted, line_quality) blend weights for a profile & mode."""
+    if mode not in ("hybrid", "neural"):
+        raise DinoError(f"unknown mode '{mode}'; choose 'hybrid' or 'neural'")
+    for w_name, raw_val in (("nn_weight", nn_weight), ("hand_weight", hand_weight), ("lq_weight", lq_weight)):
+        if isinstance(raw_val, bool):
+            raise DinoError(f"{w_name} must be a number between 0 and 1 (got {raw_val!r})")
+    if mode == "neural":
+        if nn_weight is not None and (not math.isfinite(float(nn_weight)) or abs(float(nn_weight) - 1.0) > 1e-6):
+            raise DinoError("mode 'neural' requires neural weight 1.0 (omit --dino-nn-weight or use mode 'hybrid')")
+        if hand_weight is not None and (not math.isfinite(float(hand_weight)) or abs(float(hand_weight)) > 1e-6):
+            raise DinoError("mode 'neural' cannot use a positive handcrafted weight")
+        if lq_weight is not None and (not math.isfinite(float(lq_weight)) or abs(float(lq_weight)) > 1e-6):
+            raise DinoError("mode 'neural' cannot use a positive line-quality weight")
+        return 1.0, 0.0, 0.0
+
+    if nn_weight is None and hand_weight is None and lq_weight is None:
+        w_nn, w_h, w_lq = profile.hybrid_nn_weight, profile.hybrid_hand_weight, profile.hybrid_lq_weight
+    elif hand_weight is None and lq_weight is None:
+        w_nn = float(nn_weight)
+        rem = max(0.0, 1.0 - w_nn)
+        base_rem = profile.hybrid_hand_weight + profile.hybrid_lq_weight
+        h_share = (profile.hybrid_hand_weight / base_rem) if base_rem > 0 else 0.5
+        w_h, w_lq = rem * h_share, rem * (1.0 - h_share)
+    else:
+        w_nn = profile.hybrid_nn_weight if nn_weight is None else float(nn_weight)
+        w_h = profile.hybrid_hand_weight if hand_weight is None else float(hand_weight)
+        w_lq = profile.hybrid_lq_weight if lq_weight is None else float(lq_weight)
+
+    for w_name, w_val in (("nn_weight", w_nn), ("hand_weight", w_h), ("lq_weight", w_lq)):
+        if not math.isfinite(w_val) or not (0.0 <= w_val <= 1.0):
+            raise DinoError(f"{w_name} must be between 0 and 1 (got {w_val})")
+    if abs((w_nn + w_h + w_lq) - 1.0) > 1e-4:
+        raise DinoError(f"hybrid blend weights must sum to 1.0 (got {w_nn + w_h + w_lq:.6f})")
+    return round(w_nn, 6), round(w_h, 6), round(w_lq, 6)
+
+
+def stage4_settings(
+    profile: str = DEFAULT_PROFILE,
+    mode: str = "hybrid",
+    aggregation: str = DEFAULT_AGGREGATION,
+    nn_weight: float | None = None,
+    hand_weight: float | None = None,
+    lq_weight: float | None = None,
+    layer_weights: str | None = None,
+) -> dict:
+    """Canonical hash-pinned DINOv2 configuration recorded in Stage 4 calibrations, dossiers, and releases."""
+    prof = get_profile(profile)
+    if aggregation not in AGGREGATIONS:
+        valid = ", ".join(AGGREGATIONS)
+        raise DinoError(f"unknown MaxSim aggregation '{aggregation}'; choose one of: {valid}")
+    w_nn, w_h, w_lq = resolve_blend_weights(
+        prof, mode=mode, nn_weight=nn_weight, hand_weight=hand_weight, lq_weight=lq_weight
+    )
+    lw = layer_weights if layer_weights is not None else (prof.hybrid_layer_weights if mode == "hybrid" else "simplex4")
+    if lw not in ("equal", "simplex4"):
+        raise DinoError(f"Stage 4 layer_weights must be 'equal' or 'simplex4' (got {lw!r})")
+    return {
+        "engine": "dino_maxsim",
+        "profile": prof.name,
+        "backbone": prof.backbone,
+        "resolution": [prof.height, prof.width],
+        "layers": list(prof.layers),
+        "mode": mode,
+        "aggregation": aggregation,
+        "layer_weights": lw,
+        "blend_weights": {"neural": w_nn, "handcrafted": w_h, "line_quality": w_lq},
+        "dino_feature_version": DINO_FEATURE_VERSION,
+        "line_quality_version": line_quality.LINE_QUALITY_VERSION if w_lq > 0.0 else None,
+        "checkpoint_filename": prof.checkpoint_filename,
+        "checkpoint_sha256": prof.checkpoint_sha256,
+        "repo_py_tree_sha256": EXPECTED_DINOV2_REPO_TREE_SHA256,
+    }
+
+
+def validate_stage4_settings(spec) -> dict:
+    """Verify a Stage 4 DINOv2 settings record against the current locked profile and pinned SHA-256 digests."""
+    if not isinstance(spec, dict) or spec.get("engine") != "dino_maxsim":
+        raise DinoError("invalid Stage 4 DINOv2 settings: engine must be 'dino_maxsim'")
+    try:
+        profile_name = spec["profile"]
+        mode = spec["mode"]
+        aggregation = spec["aggregation"]
+        lw = spec["layer_weights"]
+        bw = spec["blend_weights"]
+        if not isinstance(bw, dict):
+            raise TypeError("blend_weights must be an object")
+        expected = stage4_settings(
+            profile=profile_name,
+            mode=mode,
+            aggregation=aggregation,
+            nn_weight=bw["neural"],
+            hand_weight=bw["handcrafted"],
+            lq_weight=bw["line_quality"],
+            layer_weights=lw,
+        )
+    except DinoError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise DinoError(f"Stage 4 DINOv2 settings are not complete: {exc}") from exc
+    if spec != expected:
+        raise DinoError(
+            "Stage 4 DINOv2 settings do not match the current locked profile, feature version, "
+            "or pinned model SHA-256 digests; recalibrate with the present version"
+        )
+    return expected
+
+
+def verify_artifact_matches_settings(artifact: dict | None, spec: dict) -> None:
+    """Confirm a loaded DinoScorer's cryptographic artifact digests match the locked Stage 4 spec."""
+    if not isinstance(artifact, dict):
+        raise DinoError("loaded DINOv2 scorer did not report verified local model/code digests")
+    if artifact.get("checkpoint") != spec.get("checkpoint_filename") or artifact.get("checkpoint_sha256") != spec.get("checkpoint_sha256"):
+        raise DinoError(
+            f"loaded checkpoint '{artifact.get('checkpoint')}' does not match the Stage 4 calibration's "
+            f"pinned checkpoint '{spec.get('checkpoint_filename')}'"
+        )
+    if artifact.get("repo_py_tree_sha256") != spec.get("repo_py_tree_sha256"):
+        raise DinoError(
+            "loaded DINOv2 model code digest does not match the Stage 4 calibration's pinned repo SHA-256"
+        )
 
 
 # ---------------------------------------------------------------- preprocessing (pure numpy + Pillow)
@@ -981,25 +1111,13 @@ def compare_images(
 
     # Resolve & validate hybrid blend weights BEFORE extracting optional non-neural components
     # so zero-weight components (e.g. --mode hybrid --nn-weight 1.0) are skipped cleanly.
-    p = scorer.profile
-    if nn_weight is None and hand_weight is None and lq_weight is None:
-        w_nn, w_h, w_lq = p.hybrid_nn_weight, p.hybrid_hand_weight, p.hybrid_lq_weight
-    elif hand_weight is None and lq_weight is None:
-        w_nn = float(nn_weight)
-        rem = max(0.0, 1.0 - w_nn)
-        base_rem = p.hybrid_hand_weight + p.hybrid_lq_weight
-        h_share = (p.hybrid_hand_weight / base_rem) if base_rem > 0 else 0.5
-        w_h, w_lq = rem * h_share, rem * (1.0 - h_share)
-    else:
-        w_nn = p.hybrid_nn_weight if nn_weight is None else float(nn_weight)
-        w_h = p.hybrid_hand_weight if hand_weight is None else float(hand_weight)
-        w_lq = p.hybrid_lq_weight if lq_weight is None else float(lq_weight)
-
-    for w_name, w_val in (("nn_weight", w_nn), ("hand_weight", w_h), ("lq_weight", w_lq)):
-        if not math.isfinite(w_val) or not (0.0 <= w_val <= 1.0):
-            raise DinoError(f"{w_name} must be between 0 and 1 (got {w_val})")
-    if abs((w_nn + w_h + w_lq) - 1.0) > 1e-4:
-        raise DinoError(f"hybrid blend weights must sum to 1.0 (got {w_nn + w_h + w_lq:.6f})")
+    w_nn, w_h, w_lq = resolve_blend_weights(
+        scorer.profile,
+        mode="hybrid",
+        nn_weight=nn_weight,
+        hand_weight=hand_weight,
+        lq_weight=lq_weight,
+    )
 
     hand_res = None
     hand_score = None

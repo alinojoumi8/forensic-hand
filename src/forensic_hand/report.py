@@ -246,6 +246,17 @@ def _score_html(state) -> str:
             ("Release file", f"{s['release_id']}, SHA-256 {s['release_sha256']}"),
             ("Calibration", s["calibration_sha256"]),
         ]
+        dino_ss = (s.get("score_settings") or {}).get("dino")
+        if isinstance(dino_ss, dict):
+            bw = dino_ss.get("blend_weights") or {}
+            rows.append((
+                "Scoring engine",
+                (f"Frozen DINOv2 MaxSim ({dino_ss.get('profile')} / {dino_ss.get('backbone')}, "
+                 f"mode={dino_ss.get('mode')}, agg={dino_ss.get('aggregation')}, "
+                 f"blend={bw.get('neural', 1.0):.0%}/{bw.get('line_quality', 0.0):.0%}/{bw.get('handcrafted', 0.0):.0%}); "
+                 f"checkpoint SHA-256 {dino_ss.get('checkpoint_sha256')}; "
+                 f"repo tree SHA-256 {dino_ss.get('repo_py_tree_sha256')}"),
+            ))
         parts.append(f"<h3>Score {_e(s['score_id'])}</h3>{_facts_table(rows)}")
         parts.append("<p><strong>The examiner decides.</strong> What the LR does not show:</p><ul>"
                      + "".join(f"<li>{_e(x)}</li>" for x in s["limits"]) + "</ul>")
