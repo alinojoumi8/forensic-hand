@@ -261,22 +261,54 @@ def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monk
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "mode": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "local_only": "yes"})[0] == 400
-        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": [f"K{i}" for i in range(51)]})[0] == 400
+        st_net, err_net = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "local_only": False})
+        assert st_net == 400 and "offline" in err_net["error"].lower()
+        st_51, err_51 = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": [f"K{i}" for i in range(51)]})
+        assert st_51 == 400 and "at most 50" in err_51["error"].lower()
 
-        # Tampered crop bytes on disk must be refused before feature extraction (SHA-256 ledger check)
-        crop_rel = Case.open(case.path).state()["crops"][0]["file"]
-        crop_file = case.path / crop_rel
-        orig_bytes = crop_file.read_bytes()
+        # Failed profile switch leaves the currently cached scorer resident (no premature eviction)
+        server.app._dino_scorers.clear()
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "light"})[0] == 200
+        cached_light = server.app._dino_scorers["light"]
+
+        class _FailingFlagshipScorer(_StubScorer):
+            def verify_local_artifacts(self):
+                raise dino_maxsim.DinoError("canonical checkpoint 'dinov2_vitg14_reg4_pretrain.pth' not found")
+
+        monkeypatch.setattr(
+            dino_maxsim,
+            "DinoScorer",
+            lambda profile="light", local_only=True, **kw: _FailingFlagshipScorer(profile=profile),
+        )
+        st_sw, err_sw = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "flagship"})
+        assert st_sw == 400 and "not found" in err_sw["error"].lower()
+        assert server.app._dino_scorers.get("light") is cached_light
+        assert "flagship" not in server.app._dino_scorers
+        monkeypatch.setattr(dino_maxsim, "DinoScorer", _fake_scorer)
+
+        # Decoded-image byte budget is enforced before decoding stored crops
+        from forensic_hand import work as work_mod
+        monkeypatch.setattr(work_mod, "DINO_MAX_DECODED_BYTES", 1024)
+        st_mem, err_mem = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]})
+        assert st_mem == 400 and "budget" in err_mem["error"].lower()
+        monkeypatch.undo()
+        monkeypatch.setattr(dino_maxsim, "DinoScorer", _fake_scorer)
+
+        # Tampered crop bytes on disk (both questioned C1 and known reference C2) must be refused before scoring
         import os, stat
-        os.chmod(crop_file, stat.S_IREAD | stat.S_IWRITE)
-        crop_file.write_bytes(b"tampered")
-        try:
-            st_bad, err_bad = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]})
-            assert st_bad == 400
-            assert "changed" in err_bad["error"].lower() or "hash" in err_bad["error"].lower() or "match" in err_bad["error"].lower()
-        finally:
-            crop_file.write_bytes(orig_bytes)
-            os.chmod(crop_file, stat.S_IREAD)
+        crops_state = Case.open(case.path).state()["crops"]
+        for crop_idx in (0, 1):
+            crop_file = case.path / crops_state[crop_idx]["file"]
+            orig_bytes = crop_file.read_bytes()
+            os.chmod(crop_file, stat.S_IREAD | stat.S_IWRITE)
+            crop_file.write_bytes(b"tampered")
+            try:
+                st_bad, err_bad = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]})
+                assert st_bad == 400
+                assert "changed" in err_bad["error"].lower() or "hash" in err_bad["error"].lower() or "match" in err_bad["error"].lower()
+            finally:
+                crop_file.write_bytes(orig_bytes)
+                os.chmod(crop_file, stat.S_IREAD)
     finally:
         server.shutdown()
         server.server_close()

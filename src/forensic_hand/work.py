@@ -25,6 +25,7 @@ MAX_PANELS = 12
 _ID_LIMIT = 40
 DINO_MIN_KNOWN = 2
 DINO_MAX_KNOWN = 50
+DINO_MAX_DECODED_BYTES = dino_maxsim.MAX_DECODED_BYTES
 DINO_RECOMMENDED_KNOWN = DEFAULTS["score_min_known"]
 DINO_INTERPRETATION_GUIDE = (
     "0.00 means as close to the known crops as they are to each other; "
@@ -559,6 +560,7 @@ def run_dino_screen(
     weights_dir=None,
     local_only: bool = True,
     config: dict | None = None,
+    before_score=None,
 ) -> dict:
     """Read-only offline DINOv2 Ink-Patch MaxSim research screen on ledger-verified case crops.
 
@@ -584,6 +586,8 @@ def run_dino_screen(
         nn_weight = _number(nn_weight, "nn_weight", 0.0, 1.0)
     if not isinstance(local_only, bool):
         raise CaseError("local_only must be true or false")
+    if not local_only:
+        raise CaseError("DINOv2 scoring is strictly offline; local_only must be true")
 
     ids = [questioned, *known]
     if len(set(ids)) != len(ids):
@@ -595,6 +599,19 @@ def run_dino_screen(
         for b in ids[i + 1:]:
             if _overlap(crops[a], crops[b]):
                 raise CaseError(f"{a} and {b} share the same area of a page")
+
+    # Enforce aggregate decoded-image byte budget before decoding any stored crop file.
+    est_retained = 0
+    for cid in ids:
+        c = crops[cid]
+        c_bytes = dino_maxsim.estimate_decoded_bytes(c.get("width", 0), c.get("height", 0), c.get("mode"))
+        if est_retained + 2 * c_bytes > DINO_MAX_DECODED_BYTES:
+            limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)
+            raise CaseError(
+                f"selected crops exceed the {limit_mb} MiB decoded-image budget at {cid}; "
+                "use tighter signature crops or fewer references at once"
+            )
+        est_retained += c_bytes
 
     warnings: list[str] = []
     if len(known) < DINO_RECOMMENDED_KNOWN:
@@ -615,9 +632,25 @@ def run_dino_screen(
     if non_known:
         warnings.append(f"Reference crop(s) {', '.join(non_known)} come from non-known items.")
 
-    # Load crops through crop_image() so every crop's SHA-256 is verified against the ledger.
-    q_img = crop_image(case, crops[questioned])
-    k_imgs = [crop_image(case, crops[cid]) for cid in known]
+    # Load crops through crop_image() so every crop's SHA-256 is verified against the ledger
+    # before decoding, while tracking actual decoded bytes against the same memory budget.
+    actual_retained = 0
+    loaded_imgs: list[Image.Image] = []
+    for cid in ids:
+        im = crop_image(case, crops[cid])
+        im_bytes = dino_maxsim.estimate_decoded_bytes(im.width, im.height, im.mode)
+        if actual_retained + 2 * im_bytes > DINO_MAX_DECODED_BYTES:
+            limit_mb = DINO_MAX_DECODED_BYTES // (1024 * 1024)
+            raise CaseError(
+                f"selected crops exceed the {limit_mb} MiB decoded-image budget at {cid}; "
+                "use tighter signature crops or fewer references at once"
+            )
+        actual_retained += im_bytes
+        loaded_imgs.append(im)
+    q_img, k_imgs = loaded_imgs[0], loaded_imgs[1:]
+
+    if before_score is not None:
+        before_score()
 
     active_scorer = scorer
     if active_scorer is None:
@@ -625,7 +658,7 @@ def run_dino_screen(
             profile=prof_name,
             device=device,
             weights_dir=weights_dir,
-            local_only=local_only,
+            local_only=True,
         )
     elif active_scorer.profile.name != prof_name:
         raise CaseError(

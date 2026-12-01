@@ -494,34 +494,40 @@ def cmd_dino_score(args) -> int:
 
     if args.min_known < 2:
         raise DinoError(f"--min-known must be 2 or more (got {args.min_known})")
+    if len(args.known) < args.min_known:
+        raise DinoError(f"the score needs {args.min_known} or more known signatures; it has {len(args.known)}")
     max_knowns = 50
     if len(args.known) > max_knowns:
         raise DinoError(f"too many known signatures ({len(args.known)}); maximum is {max_knowns}")
 
     hand_weights = None
     if args.weights:
-        loaded = wt.load(args.weights)
+        loaded = wt.load_weights(args.weights)
         hand_weights = loaded["weights"]
 
-    max_total_pixels = 250_000_000  # ~750 MB uncompressed RGB cap across all inputs
-    seen_pixels = 0
+    max_total_bytes = dino_maxsim.MAX_DECODED_BYTES
+    retained_bytes = 0
 
     def _load_img(path_str: str) -> Image.Image:
-        nonlocal seen_pixels
+        nonlocal retained_bytes
         path = Path(path_str)
         if not path.is_file():
             raise DinoError(f"signature image not found: {path}")
         try:
             with Image.open(path) as im:
                 w_px, h_px = im.size
-                seen_pixels += int(w_px) * int(h_px)
-                if seen_pixels > max_total_pixels:
+                img_bytes = dino_maxsim.estimate_decoded_bytes(w_px, h_px, im.mode)
+                # Account for temporary decode + copy peak alongside already-retained images.
+                if retained_bytes + 2 * img_bytes > max_total_bytes:
+                    limit_mb = max_total_bytes // (1024 * 1024)
                     raise DinoError(
-                        f"cumulative image size exceeds {max_total_pixels // 1_000_000} megapixels at {path}; "
+                        f"cumulative decoded image memory exceeds {limit_mb} MiB budget at {path}; "
                         "crop signatures tightly or compare fewer references at once"
                     )
                 im.load()
-                return im.copy()
+                copied = im.copy()
+                retained_bytes += dino_maxsim.estimate_decoded_bytes(copied.width, copied.height, copied.mode)
+                return copied
         except DinoError:
             raise
         except Exception as exc:
@@ -816,9 +822,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-known", type=int, default=DEFAULTS["score_min_known"],
                    help="minimum known signatures required (default: %(default)s)")
     p.add_argument("--device", default="auto", help="compute device: auto, cuda, mps, or cpu (default: %(default)s)")
-    p.add_argument("--weights-dir", help="folder to cache/load DINOv2 model weights (sets TORCH_HOME)")
+    p.add_argument("--weights-dir", help="folder holding local DINOv2 hub repo and checkpoints")
     p.add_argument("--local-only", action="store_true",
-                   help="refuse network downloads; require weights to already exist locally")
+                   help="strictly offline mode (always enabled; kept for CLI compatibility)")
     p.add_argument("--list-profiles", action="store_true", help="show available DINOv2 profiles and exit")
     p.add_argument("--json", action="store_true", help="print full JSON output")
     p.set_defaults(func=cmd_dino_score)

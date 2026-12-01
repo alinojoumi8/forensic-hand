@@ -78,23 +78,25 @@ class WorkbenchApp:
     def case(self) -> Case:
         return Case.open(self.case_path)
 
-    def _evict_other_dino_scorers(self, keep_profile: str) -> None:
+    def _evict_other_dino_scorers(self, keep_profile: str) -> list[str]:
         """Keep at most one backbone resident in VRAM so 8-12 GB GPUs never OOM on profile switch."""
         stale = [k for k in self._dino_scorers if k != keep_profile]
         if not stale:
-            return
+            return []
         for k in stale:
             self._dino_scorers.pop(k, None)
         if "torch" in sys.modules:
             torch_mod = sys.modules["torch"]
             if torch_mod is not None and torch_mod.cuda.is_available():
                 torch_mod.cuda.empty_cache()
+        return stale
 
-    def _get_dino_scorer(self, profile: str, local_only: bool = False) -> dino_maxsim.DinoScorer:
+    def _get_dino_scorer(self, profile: str, local_only: bool = True) -> dino_maxsim.DinoScorer:
+        if not local_only:
+            raise CaseError("DINOv2 scoring is strictly offline; local_only must be true")
         scorer = self._dino_scorers.get(profile)
         if scorer is None:
-            self._evict_other_dino_scorers(profile)
-            scorer = dino_maxsim.DinoScorer(profile=profile, local_only=local_only)
+            scorer = dino_maxsim.DinoScorer(profile=profile, local_only=True)
         return scorer
 
     # ------------------------------------------------------------ state for the page
@@ -167,22 +169,48 @@ class WorkbenchApp:
             local_only = body.get("local_only", True)
             if not isinstance(local_only, bool):
                 raise CaseError("local_only must be true or false")
+            if not local_only:
+                raise CaseError("DINOv2 scoring is strictly offline; local_only must be true")
             known_ids = body.get("known")
             if isinstance(known_ids, list) and len(known_ids) > 50:
                 raise CaseError(f"choose at most 50 known crops per screen (got {len(known_ids)})")
             mode = body.get("mode", "hybrid")
             with self._dino_lock:
-                scorer = self._get_dino_scorer(profile, local_only=True)
-                result = run_dino_screen(
-                    case,
-                    body.get("questioned"),
-                    known_ids,
-                    profile=profile,
-                    mode=mode,
-                    nn_weight=body.get("nn_weight"),
-                    scorer=scorer,
-                    local_only=True,
-                )
+                cached = self._dino_scorers.get(profile)
+                scorer = cached if cached is not None else self._get_dino_scorer(profile, local_only=True)
+                evicted: list[str] = []
+
+                def _prepare_switch() -> None:
+                    if cached is not None:
+                        return
+                    if hasattr(scorer, "verify_local_artifacts"):
+                        scorer.verify_local_artifacts()
+                    evicted.extend(self._evict_other_dino_scorers(profile))
+
+                try:
+                    result = run_dino_screen(
+                        case,
+                        body.get("questioned"),
+                        known_ids,
+                        profile=profile,
+                        mode=mode,
+                        nn_weight=body.get("nn_weight"),
+                        scorer=scorer,
+                        local_only=True,
+                        before_score=_prepare_switch,
+                    )
+                except Exception:
+                    if evicted:
+                        if "torch" in sys.modules:
+                            torch_mod = sys.modules["torch"]
+                            if torch_mod is not None and torch_mod.cuda.is_available():
+                                torch_mod.cuda.empty_cache()
+                        prev_profile = evicted[-1]
+                        self._dino_scorers[prev_profile] = dino_maxsim.DinoScorer(
+                            profile=prev_profile,
+                            local_only=True,
+                        )
+                    raise
                 self._dino_scorers[profile] = scorer
                 return result
         if path == "/api/report":
@@ -334,6 +362,13 @@ class WorkbenchServer(ThreadingHTTPServer):
 
 
 def create_server(case_path, port: int = 0, host: str = "127.0.0.1") -> WorkbenchServer:
+    """Create the local Workbench HTTP server (loopback 127.0.0.1 by default).
+
+    Binding to 0.0.0.0 is supported solely for isolated container deployments that
+    publish the port exclusively on host loopback (e.g. ``-p 127.0.0.1:8765:8765``).
+    Host-header and bearer-token checks guard against CSRF/unauthenticated calls,
+    not network eavesdropping; this HTTP server does not provide transport TLS.
+    """
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError(f"host must be one of {', '.join(ALLOWED_BIND_HOSTS)}")
     app = WorkbenchApp(case_path)

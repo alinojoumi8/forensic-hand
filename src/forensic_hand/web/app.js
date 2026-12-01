@@ -1060,7 +1060,7 @@ function dinoResultNode(r) {
     dinoMeterCanvas(r.score),
     el("div", { class: "dino-meter-labels" },
       el("span", { text: "−2.50 (farther from knowns)" }),
-      el("span", { text: "0.00 (same as knowns)" }),
+      el("span", { text: "0.00 (neutral aggregate)" }),
       el("span", { text: "+2.50 (closer)" })),
     el("p", { class: "muted small", text: r.interpretation_guide }),
     ...(r.warnings || []).map((wMsg) => el("div", { class: "dino-warn", text: wMsg })),
@@ -1101,6 +1101,7 @@ function dinoDialog() {
   const labelOf = (c) => `${c.crop_id} · ${c.evidence_id} p${c.page} (${roleWord[roleOf(c)] || roleOf(c)})${c.label ? ` · ${c.label}` : ""}`;
   const validCropIds = new Set(S.crops.map((c) => c.crop_id));
 
+  const maxKnown = info.max_known || 50;
   const draft = ui.dinoDraft;
   if (!draft.profile || !info.profiles.some((p) => p.name === draft.profile)) draft.profile = info.default_profile || "light";
   if (!draft.questioned || !validCropIds.has(draft.questioned)) {
@@ -1108,7 +1109,7 @@ function dinoDialog() {
     draft.questioned = firstQ ? firstQ.crop_id : null;
   }
   if (!Array.isArray(draft.known)) {
-    draft.known = S.crops.filter((c) => roleOf(c) === "known" && c.crop_id !== draft.questioned).map((c) => c.crop_id);
+    draft.known = S.crops.filter((c) => roleOf(c) === "known" && c.crop_id !== draft.questioned).slice(0, maxKnown).map((c) => c.crop_id);
   } else {
     draft.known = draft.known.filter((id) => validCropIds.has(id) && id !== draft.questioned);
   }
@@ -1184,7 +1185,6 @@ function dinoDialog() {
     qSelect.onchange = () => { draft.questioned = qSelect.value; renderKnownBoxes(); };
     renderKnownBoxes();
 
-    const maxKnown = info.max_known || 50;
     const runBtn = el("button", {
       class: "btn primary", type: "button", id: "dinoRun",
       disabled: !info.available || Boolean(ui.dinoRunning),
@@ -1214,8 +1214,8 @@ function dinoDialog() {
           ui.dinoHistory.unshift(result);
           if (ui.dinoHistory.length > 20) ui.dinoHistory.length = 20;
           renderInspector();
+          toast(`DINOv2 (${result.profile}): ${result.score >= 0 ? "+" : ""}${result.score.toFixed(4)}`);
         }
-        toast(`DINOv2 (${result.profile}): ${result.score >= 0 ? "+" : ""}${result.score.toFixed(4)}`);
         if ($("#dlgDino").open) dinoDialog();
       } catch (error) {
         if (ui.dinoRunId !== runId) return;

@@ -25,8 +25,9 @@ Method
 Core forensic-hand stays dependency-light: PyTorch and torchvision are imported lazily only
 when DinoScorer is instantiated (`pip install "forensic-hand[ml]"`).
 
-Status: Raw research score. Not a likelihood ratio and not calibrated for casework until
-calibrated and released through Stage 4 (fhand prereg / calibrate / validate / release).
+Status: Research-only raw score. Not a likelihood ratio and not calibrated for casework.
+The existing Stage 4 workflow (fhand prereg / calibrate / validate / release) calibrates and
+releases writer.py only; it does not support DINOv2 calibration or validation.
 """
 
 from __future__ import annotations
@@ -34,7 +35,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
-import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +57,39 @@ FLOOR = 0.01
 LOG_RATIO_LIMIT = 2.5
 MAX_INK_PATCHES = 128
 INK_PATCH_THRESHOLD = 0.012
+MAX_DECODED_BYTES = 512 * 1024 * 1024  # 512 MiB retained + decode/copy headroom
+
+# Verified SHA-256 tree digest over all 157 .py files in upstream facebookresearch/dinov2 (main).
+EXPECTED_DINOV2_REPO_TREE_SHA256 = "7b3c63adc5bebd6a10fd7b8a98585adc07fd9fe0c498655d1d598b8d29ef1a7c"
+
+_MODE_BYTES_PER_PIXEL: dict[str, int] = {
+    "1": 1,
+    "L": 1,
+    "P": 1,
+    "LA": 2,
+    "La": 2,
+    "PA": 2,
+    "I;16": 2,
+    "I;16L": 2,
+    "I;16B": 2,
+    "I;16N": 2,
+    "RGB": 3,
+    "YCbCr": 3,
+    "LAB": 3,
+    "HSV": 3,
+    "RGBA": 4,
+    "RGBX": 4,
+    "RGBa": 4,
+    "CMYK": 4,
+    "I": 4,
+    "F": 4,
+}
+
+
+def estimate_decoded_bytes(width: int, height: int, mode: str | None = "RGB") -> int:
+    """Upper-bound uncompressed pixel buffer bytes for an image of (width, height, mode)."""
+    bpp = _MODE_BYTES_PER_PIXEL.get(mode or "", 4)
+    return max(0, int(width)) * max(0, int(height)) * bpp
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -352,6 +385,8 @@ def compare(
         raise DinoError(f"min_known must be 2 or more; spread needs at least two known signatures (got {min_known})")
     if len(knowns) < min_known:
         raise DinoError(f"the score needs {min_known} or more known signatures; it has {len(knowns)}")
+    if isinstance(floor, bool) or not isinstance(floor, int | float) or not math.isfinite(floor) or floor <= 0.0:
+        raise DinoError(f"floor must be a positive finite number (got {floor})")
     if aggregation not in AGGREGATIONS:
         valid = ", ".join(AGGREGATIONS)
         raise DinoError(f"unknown MaxSim aggregation '{aggregation}'; choose one of: {valid}")
@@ -474,16 +509,27 @@ def _import_torch():
 
 
 def _pick_device(torch_mod, requested: str) -> str:
-    req = requested.lower()
-    if req == "auto":
+    req = str(requested).strip()
+    req_low = req.lower()
+    if req_low == "auto":
         if torch_mod.cuda.is_available():
             return "cuda"
         if getattr(torch_mod.backends, "mps", None) and torch_mod.backends.mps.is_available():
             return "mps"
         return "cpu"
-    if req.startswith("cuda") and not torch_mod.cuda.is_available():
+    if req_low.startswith("cuda") and not torch_mod.cuda.is_available():
         raise DinoError("CUDA device was requested, but no CUDA GPU is available on this machine")
-    return requested
+    if req_low == "mps" and not (getattr(torch_mod.backends, "mps", None) and torch_mod.backends.mps.is_available()):
+        raise DinoError("MPS device was requested, but Apple MPS is not available on this machine")
+    try:
+        parsed = torch_mod.device(req)
+    except Exception as exc:
+        raise DinoError(f"invalid compute device '{requested}': {exc}") from exc
+    if parsed.type == "cuda" and parsed.index is not None and parsed.index >= torch_mod.cuda.device_count():
+        raise DinoError(
+            f"CUDA device '{requested}' is out of range (found {torch_mod.cuda.device_count()} CUDA device(s))"
+        )
+    return req
 
 
 def _sha256_file(path: Path) -> str:
@@ -494,11 +540,41 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_hub_dir(torch_mod, weights_dir: Path | None) -> Path:
+    """Resolve the Torch Hub directory without reading/mutating process-global TORCH_HOME."""
+    if weights_dir is not None:
+        wd = Path(weights_dir)
+        hub_sub = wd / "hub"
+        if hub_sub.is_dir() or not (wd / "checkpoints").is_dir():
+            return hub_sub
+        return wd
+    return Path(torch_mod.hub.get_dir())
+
+
+def _hash_python_tree(repo_dir: Path) -> tuple[str, int]:
+    """Compute a deterministic SHA-256 digest over all .py files in a local hub repository."""
+    root = repo_dir.resolve()
+    py_files = sorted(f for f in repo_dir.rglob("*.py") if f.is_file() or f.is_symlink())
+    if not py_files:
+        raise DinoError(f"offline DINOv2 model repo '{repo_dir}' contains no Python source files")
+    h = hashlib.sha256()
+    for path in py_files:
+        if path.is_symlink():
+            raise DinoError(f"offline DINOv2 model repo contains disallowed symlink: {path.name}")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise DinoError(f"offline DINOv2 model repo path escapes root: {path.name}")
+        rel = path.relative_to(repo_dir).as_posix()
+        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return h.hexdigest(), len(py_files)
+
+
 class DinoScorer:
     """Lazy-loading offline frozen DINOv2 ink-patch extractor supporting 'light' and 'flagship' profiles.
 
     Never performs network downloads during scoring: requires pre-provisioned local DINOv2 hub code
-    and the verified canonical checkpoint matching profile.checkpoint_sha256.
+    matching EXPECTED_DINOV2_REPO_TREE_SHA256 and the verified canonical checkpoint matching
+    profile.checkpoint_sha256.
     """
 
     def __init__(
@@ -508,10 +584,12 @@ class DinoScorer:
         weights_dir: str | Path | None = None,
         local_only: bool = True,
     ) -> None:
+        if not isinstance(local_only, bool) or not local_only:
+            raise DinoError("DINOv2 scoring is strictly offline; local_only=False is not supported")
         self.profile = get_profile(profile)
         self._requested_device = device
         self._weights_dir = Path(weights_dir) if weights_dir else None
-        self._local_only = bool(local_only)
+        self._local_only = True
         self._backbone = None
         self._device: str | None = None
         self._artifact_info: dict[str, str] | None = None
@@ -527,58 +605,101 @@ class DinoScorer:
     def artifact_info(self) -> dict[str, str] | None:
         return dict(self._artifact_info) if self._artifact_info else None
 
+    def _locate_local_artifacts(self, torch_mod) -> tuple[Path, Path, str, int, str]:
+        """Locate and verify local DINOv2 Python source tree and canonical checkpoint presence."""
+        hub_dir = _resolve_hub_dir(torch_mod, self._weights_dir)
+        cands = sorted(d for d in hub_dir.glob("facebookresearch_dinov2_*") if d.is_dir())
+        local_repo = next((d for d in cands if d.name == "facebookresearch_dinov2_main"), cands[0] if cands else None)
+        if local_repo is None:
+            raise DinoError(
+                f"offline DINOv2 model repo not found in {hub_dir}. "
+                "Scoring never downloads over the network; pre-provision facebookresearch/dinov2 locally first."
+            )
+
+        repo_tree_sha, py_count = _hash_python_tree(local_repo)
+        if EXPECTED_DINOV2_REPO_TREE_SHA256 and repo_tree_sha != EXPECTED_DINOV2_REPO_TREE_SHA256:
+            raise DinoError(
+                f"offline DINOv2 model code integrity mismatch in '{local_repo.name}': "
+                f"expected tree SHA-256 {EXPECTED_DINOV2_REPO_TREE_SHA256[:16]}…, got {repo_tree_sha[:16]}…"
+            )
+
+        hubconf = local_repo / "hubconf.py"
+        hubconf_sha = _sha256_file(hubconf)[:16] if hubconf.is_file() else "unknown"
+
+        ckpt_path = hub_dir / "checkpoints" / self.profile.checkpoint_filename
+        if not ckpt_path.is_file():
+            raise DinoError(
+                f"canonical checkpoint '{self.profile.checkpoint_filename}' not found in {ckpt_path.parent}. "
+                "Scoring never downloads over the network; place the verified weights file there first."
+            )
+        return local_repo, ckpt_path, repo_tree_sha, py_count, hubconf_sha
+
+    def verify_local_artifacts(self) -> dict[str, str]:
+        """Validate device, local DINOv2 code tree, and canonical checkpoint before model load/eviction."""
+        torch, _ = _import_torch()
+        _pick_device(torch, self._requested_device)
+        local_repo, ckpt_path, repo_tree_sha, py_count, hubconf_sha = self._locate_local_artifacts(torch)
+        actual_sha = _sha256_file(ckpt_path)
+        if self.profile.checkpoint_sha256 and actual_sha != self.profile.checkpoint_sha256:
+            raise DinoError(
+                f"checkpoint integrity mismatch for '{ckpt_path.name}': "
+                f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
+            )
+        return {
+            "repo": local_repo.name,
+            "repo_py_tree_sha256": repo_tree_sha,
+            "repo_py_files": str(py_count),
+            "hubconf_sha256_16": hubconf_sha,
+            "checkpoint": ckpt_path.name,
+            "checkpoint_sha256": actual_sha,
+        }
+
     def _load_backbone(self):
         if self._backbone is not None:
             return self._backbone
         torch, _ = _import_torch()
-        self._device = _pick_device(torch, self._requested_device)
-
-        prev_torch_home = os.environ.get("TORCH_HOME")
-        if self._weights_dir is not None:
-            os.environ["TORCH_HOME"] = str(self._weights_dir)
+        target_device = _pick_device(torch, self._requested_device)
 
         try:
-            hub_dir = Path(torch.hub.get_dir())
-            # Prefer exact deterministic hub directory ordering
-            cands = sorted(d for d in hub_dir.glob("facebookresearch_dinov2_*") if d.is_dir())
-            local_repo = next((d for d in cands if d.name == "facebookresearch_dinov2_main"), cands[0] if cands else None)
-            if local_repo is None:
-                raise DinoError(
-                    f"offline DINOv2 model repo not found in {hub_dir}. "
-                    "Scoring never downloads over the network; pre-provision facebookresearch/dinov2 locally first."
-                )
+            local_repo, ckpt_path, repo_tree_sha, py_count, hubconf_sha = self._locate_local_artifacts(torch)
 
-            ckpt_path = hub_dir / "checkpoints" / self.profile.checkpoint_filename
-            if not ckpt_path.is_file():
-                raise DinoError(
-                    f"canonical checkpoint '{self.profile.checkpoint_filename}' not found in {ckpt_path.parent}. "
-                    "Scoring never downloads over the network; place the verified weights file there first."
-                )
+            # Verify and load the canonical checkpoint from one open file handle so a path
+            # replacement between hashing and torch.load cannot swap in unverified bytes.
+            with ckpt_path.open("rb") as fh:
+                h = hashlib.sha256()
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+                actual_sha = h.hexdigest()
+                if self.profile.checkpoint_sha256 and actual_sha != self.profile.checkpoint_sha256:
+                    raise DinoError(
+                        f"checkpoint integrity mismatch for '{ckpt_path.name}': "
+                        f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
+                    )
 
-            actual_sha = _sha256_file(ckpt_path)
-            if self.profile.checkpoint_sha256 and actual_sha != self.profile.checkpoint_sha256:
-                raise DinoError(
-                    f"checkpoint integrity mismatch for '{ckpt_path.name}': "
-                    f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
-                )
+                # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
+                with contextlib.redirect_stdout(sys.stderr):
+                    model = torch.hub.load(
+                        str(local_repo),
+                        self.profile.backbone,
+                        source="local",
+                        pretrained=False,
+                        verbose=False,
+                    )
+                fh.seek(0)
+                state = torch.load(fh, map_location="cpu", weights_only=True)
 
-            hubconf = local_repo / "hubconf.py"
-            repo_sha = _sha256_file(hubconf)[:16] if hubconf.is_file() else "unknown"
-
-            # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
-            with contextlib.redirect_stdout(sys.stderr):
-                model = torch.hub.load(
-                    str(local_repo),
-                    self.profile.backbone,
-                    source="local",
-                    pretrained=False,
-                    verbose=False,
-                )
-            state = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
             model.load_state_dict(state, strict=True)
+            for param in model.parameters():
+                param.requires_grad = False
+            model = model.to(target_device).eval()
+
+            self._device = target_device
+            self._backbone = model
             self._artifact_info = {
                 "repo": local_repo.name,
-                "hubconf_sha256_16": repo_sha,
+                "repo_py_tree_sha256": repo_tree_sha,
+                "repo_py_files": str(py_count),
+                "hubconf_sha256_16": hubconf_sha,
                 "checkpoint": ckpt_path.name,
                 "checkpoint_sha256": actual_sha,
             }
@@ -586,16 +707,7 @@ class DinoScorer:
             raise
         except Exception as exc:
             raise DinoError(f"failed to load local DINOv2 backbone '{self.profile.backbone}': {exc}") from exc
-        finally:
-            if self._weights_dir is not None:
-                if prev_torch_home is None:
-                    os.environ.pop("TORCH_HOME", None)
-                else:
-                    os.environ["TORCH_HOME"] = prev_torch_home
 
-        for param in model.parameters():
-            param.requires_grad = False
-        self._backbone = model.to(self._device).eval()
         return self._backbone
 
     def features(self, img: Image.Image) -> dict:
@@ -609,6 +721,8 @@ class DinoScorer:
         labels: list[str] | None = None,
     ) -> list[dict]:
         """Extract normalized top-K ink patch embeddings for a list of signature images."""
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise DinoError(f"batch_size must be a positive integer (got {batch_size})")
         if not imgs:
             return []
         torch, F = _import_torch()

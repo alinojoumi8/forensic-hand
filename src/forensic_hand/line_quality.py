@@ -99,9 +99,16 @@ def soft_ink_field(img: Image.Image) -> tuple[np.ndarray, np.ndarray, bool]:
         empty = np.zeros_like(a, dtype=np.float32)
         return empty, np.zeros((h, w), dtype=np.bool_), False
 
-    # Pure or near-binary scans (e.g., BHSig260) need no background subtraction.
+    # Pure or near-binary scans (e.g., BHSig260) whose unique tones all sit strictly in
+    # the dark-ink (<= 50) or light-paper (>= 200) bands need no background subtraction.
+    # Intermediate gray shadows (e.g., level 190) go through background estimation below.
     uniq_vals = np.unique(a)
-    if uniq_vals.size <= 4 and float(a.max()) >= 200.0 and float(a.min()) <= 50.0:
+    if (
+        uniq_vals.size <= 4
+        and float(a.max()) >= 200.0
+        and float(a.min()) <= 50.0
+        and bool(np.all((uniq_vals <= 50.0) | (uniq_vals >= 200.0)))
+    ):
         soft = np.clip((255.0 - a) / 255.0, 0.0, 1.0)
         return soft, (soft > 0.2), True
 
@@ -377,6 +384,8 @@ def compare(
     Uses the same writer-normalized log-ratio convention as writer.compare():
     0 means as close to the knowns as the knowns are to each other; negative means farther away.
     """
+    if min_known < 2:
+        raise LineQualityError(f"line quality needs min_known >= 2 to compute spread (got {min_known})")
     if len(knowns) < min_known:
         raise LineQualityError(f"line quality needs {min_known} or more known signatures; it has {len(knowns)}")
 

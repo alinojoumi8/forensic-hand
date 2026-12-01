@@ -489,3 +489,213 @@ def test_cli_dino_score_json_and_missing_torch_message(tmp_path: Path, capsys):
     rc_min1 = cli.main(["dino-score", "--questioned", str(q_path), "--known", str(k_paths[0]), "--min-known", "1"])
     assert rc_min1 == 2
     assert "2 or more" in capsys.readouterr().err
+
+    # Too few references rejected BEFORE decoding unreadable images
+    rc_few = cli.main([
+        "dino-score", "--questioned", str(bad_path),
+        "--known", str(k_paths[0]), str(k_paths[1]), "--min-known", "3",
+    ])
+    assert rc_few == 2
+    assert "3 or more" in capsys.readouterr().err
+
+    # Valid `fhand weights` JSON loads via weights.load_weights
+    from forensic_hand import calibrate as cal, weights as wt, writer as wr
+
+    grp_names = list(wr.GROUPS)
+    n_grp = len(grp_names)
+    w_map = {g: round(1.0 / n_grp, 6) for g in grp_names}
+    w_map[grp_names[0]] = round(1.0 - sum(v for k, v in w_map.items() if k != grp_names[0]), 6)
+    w_body = {
+        "kind": wt.KIND,
+        "format": wt.FORMAT,
+        "status": "candidate",
+        "feature_version": wr.FEATURE_VERSION,
+        "weights": w_map,
+        "data": {"writers": ["W1", "W2"]},
+    }
+    w_body["results_sha256"] = cal._hash(w_body)
+    w_path = tmp_path / "weights.json"
+    wt.save_weights(w_body, w_path)
+    with mock.patch.object(
+        dino_maxsim, "DinoScorer", side_effect=lambda profile, **kw: _StubScorer(profile=profile)
+    ):
+        rc_w = cli.main([
+            "dino-score", "--questioned", str(q_path),
+            "--known", *[str(p) for p in k_paths],
+            "--min-known", "3", "--weights", str(w_path), "--json",
+        ])
+    assert rc_w == 0
+    assert json.loads(capsys.readouterr().out)["handcrafted"] is not None
+
+    # Mode-aware decoded byte budget rejects images exceeding memory cap
+    with mock.patch.object(dino_maxsim, "MAX_DECODED_BYTES", 1024):
+        rc_mem = cli.main([
+            "dino-score", "--questioned", str(q_path),
+            "--known", *[str(p) for p in k_paths], "--min-known", "3",
+        ])
+    assert rc_mem == 2
+    assert "decoded image memory" in capsys.readouterr().err
+
+
+def test_floor_batch_size_and_min_known_validation():
+    prof = dino_maxsim.get_profile("light")
+    mask = np.array([True, True])
+    vec = _unit_rows([[1.0, 0.0], [0.0, 1.0]])
+    rec = _make_patch_record("light", {L: vec for L in prof.layers}, mask)
+
+    # Identical records with default positive floor return 0.0 (no division by zero)
+    res_id = dino_maxsim.compare(rec, [rec, rec, rec], min_known=2)
+    assert math.isclose(res_id["score"], 0.0, abs_tol=1e-6)
+
+    for bad_floor in (0, 0.0, -0.01, float("nan"), float("inf"), True):
+        with pytest.raises(dino_maxsim.DinoError, match="positive finite"):
+            dino_maxsim.compare(rec, [rec, rec, rec], min_known=2, floor=bad_floor)
+
+    # line_quality.compare must reject min_known < 2 even on direct calls
+    q_feat = line_quality.features(_make_signature_image(seed=50))
+    assert q_feat is not None
+    with pytest.raises(line_quality.LineQualityError, match="min_known >= 2"):
+        line_quality.compare(q_feat, [], min_known=0)
+
+    # DinoScorer rejects local_only=False and nonpositive batch sizes before loading PyTorch
+    with pytest.raises(dino_maxsim.DinoError, match="strictly offline"):
+        dino_maxsim.DinoScorer(profile="light", local_only=False)
+
+    scorer = dino_maxsim.DinoScorer(profile="light", local_only=True)
+    im = _make_signature_image(seed=51)
+    with mock.patch.object(scorer, "_load_backbone", side_effect=AssertionError("must not load")):
+        for bad_bs in (0, -1, True):
+            with pytest.raises(dino_maxsim.DinoError, match="positive integer"):
+                scorer.features_batch([im], batch_size=bad_bs)
+
+
+def test_line_quality_excludes_mid_gray_from_binary_shortcut():
+    # Pure 0/255 scan takes the binary shortcut
+    pure_bin = _make_signature_image(seed=60, binary=True)
+    _, _, is_bin = line_quality.soft_ink_field(pure_bin)
+    assert is_bin is True
+
+    # 3-tone image with black ink (0), white paper (255), and broad gray shadow (190) must NOT take shortcut
+    arr = np.full((120, 300), 255, dtype=np.uint8)
+    arr[:, :120] = 190
+    arr[50:55, 40:260] = 0
+    soft, core, is_bin_shadow = line_quality.soft_ink_field(Image.fromarray(arr, mode="L"))
+    assert is_bin_shadow is False
+    # Gray shadow must not be classified as ink
+    assert float(core[:30, :100].mean()) < 0.05
+    assert float(soft[:30, :100].mean()) < 0.15
+
+
+def test_offline_loader_integrity_weights_dir_and_device_errors(tmp_path: Path, monkeypatch):
+    import hashlib
+    import os
+    import types
+
+    # Build a minimal fake hub directory under explicit weights_dir (B) while fake torch.hub.get_dir() returns (A)
+    hub_a = tmp_path / "global_override_A" / "hub"
+    hub_a.mkdir(parents=True)
+    weights_b = tmp_path / "explicit_B"
+    repo_b = weights_b / "hub" / "facebookresearch_dinov2_main"
+    (repo_b / "dinov2").mkdir(parents=True)
+    (repo_b / "hubconf.py").write_text("def dinov2_vitl14_reg(pretrained=False): pass\n", encoding="utf-8")
+    (repo_b / "dinov2" / "model.py").write_text("X = 1\n", encoding="utf-8")
+    ckpt_dir = weights_b / "hub" / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_bytes = b"verified-checkpoint-bytes-v1"
+    ckpt_sha = hashlib.sha256(ckpt_bytes).hexdigest()
+    ckpt_path = ckpt_dir / "dinov2_vitl14_reg4_pretrain.pth"
+    ckpt_path.write_bytes(ckpt_bytes)
+    tree_sha, _ = dino_maxsim._hash_python_tree(repo_b)
+
+    class _FakeModel:
+        def __init__(self, fail_to: bool = False):
+            self.fail_to = fail_to
+            self.loaded_state = None
+            self.moved_to = None
+
+        def load_state_dict(self, state, strict=True):
+            self.loaded_state = state
+
+        def parameters(self):
+            return []
+
+        def to(self, dev):
+            if self.fail_to:
+                raise RuntimeError("CUDA out of memory")
+            self.moved_to = dev
+            return self
+
+        def eval(self):
+            return self
+
+    loaded_fh_bytes: list[bytes] = []
+    hub_called: list[str] = []
+    model_holder = {"model": _FakeModel()}
+
+    def _fake_hub_load(repo, name, source=None, pretrained=None, verbose=None):
+        hub_called.append(repo)
+        assert source == "local" and pretrained is False
+        return model_holder["model"]
+
+    def _fake_torch_load(obj, map_location=None, weights_only=None):
+        assert weights_only is True
+        # Must receive an open file handle (not a reopened string/Path) holding the exact verified bytes
+        assert hasattr(obj, "read") and not isinstance(obj, (str, Path))
+        loaded_fh_bytes.append(obj.read())
+        return {"w": 1}
+
+    def _fake_device(spec):
+        if spec not in ("cpu", "cuda", "cuda:0"):
+            raise RuntimeError(f"Expected one of cpu, cuda; got {spec}")
+        return types.SimpleNamespace(type=spec.split(":")[0], index=None)
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False, device_count=lambda: 0, is_bf16_supported=lambda: False),
+        backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False)),
+        hub=types.SimpleNamespace(get_dir=lambda: str(hub_a), load=_fake_hub_load),
+        load=_fake_torch_load,
+        device=_fake_device,
+    )
+
+    monkeypatch.setattr(dino_maxsim, "_import_torch", lambda: (fake_torch, None))
+    monkeypatch.setattr(dino_maxsim, "EXPECTED_DINOV2_REPO_TREE_SHA256", tree_sha)
+    orig_prof = dino_maxsim.PROFILES["light"]
+    monkeypatch.setitem(
+        dino_maxsim.PROFILES,
+        "light",
+        dino_maxsim.DinoProfile(**{**orig_prof.__dict__, "checkpoint_sha256": ckpt_sha}),
+    )
+
+    # 1. Explicit weights_dir beats global torch.hub.get_dir() without mutating TORCH_HOME
+    prev_env = os.environ.get("TORCH_HOME")
+    scorer = dino_maxsim.DinoScorer(profile="light", device="cpu", weights_dir=weights_b, local_only=True)
+    scorer._load_backbone()
+    assert os.environ.get("TORCH_HOME") == prev_env
+    assert hub_called == [str(repo_b)]
+    assert loaded_fh_bytes == [ckpt_bytes]
+    assert scorer.artifact_info["checkpoint_sha256"] == ckpt_sha
+    assert scorer.artifact_info["repo_py_tree_sha256"] == tree_sha
+
+    # 2. Invalid explicit device raises DinoError before checkpoint/hub load
+    hub_called.clear()
+    bad_dev = dino_maxsim.DinoScorer(profile="light", device="not_a_device", weights_dir=weights_b, local_only=True)
+    with pytest.raises(dino_maxsim.DinoError, match="invalid compute device"):
+        bad_dev._load_backbone()
+    assert hub_called == []
+
+    # 3. model.to() failure translates to DinoError and leaves backbone/artifact unpublished
+    model_holder["model"] = _FakeModel(fail_to=True)
+    fail_to_scorer = dino_maxsim.DinoScorer(profile="light", device="cpu", weights_dir=weights_b, local_only=True)
+    with pytest.raises(dino_maxsim.DinoError, match="CUDA out of memory"):
+        fail_to_scorer._load_backbone()
+    assert fail_to_scorer._backbone is None
+    assert fail_to_scorer.artifact_info is None
+
+    # 4. Tampered Python module in local repo is rejected BEFORE torch.hub.load executes
+    hub_called.clear()
+    model_holder["model"] = _FakeModel(fail_to=False)
+    (repo_b / "dinov2" / "model.py").write_text("X = 999  # tampered\n", encoding="utf-8")
+    tampered = dino_maxsim.DinoScorer(profile="light", device="cpu", weights_dir=weights_b, local_only=True)
+    with pytest.raises(dino_maxsim.DinoError, match="model code integrity mismatch"):
+        tampered._load_backbone()
+    assert hub_called == []
