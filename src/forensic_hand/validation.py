@@ -199,24 +199,16 @@ def _score_rows(scores: dict) -> dict:
     return row
 
 
-def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
-    """Batched strictly-offline DINOv2 MaxSim (+ optional line-quality + handcrafted) comparisons per stratum."""
-    dino_spec = dino_maxsim.validate_stage4_settings(cfg["dino"])
-    k = int(cfg["score_min_known"])
-    if k < 2:
-        raise dino_maxsim.DinoError(f"min_known must be 2 or more (got {k})")
-    learned = cfg.get("writer_weights")
-    hand_weights = learned["weights"] if learned is not None else None
-    bw = dino_spec["blend_weights"]
-    w_nn, w_h, w_lq = float(bw["neural"]), float(bw["handcrafted"]), float(bw["line_quality"])
-    mode = dino_spec["mode"]
-    agg = dino_spec["aggregation"]
-    lw = dino_spec["layer_weights"]
-    prof = dino_maxsim.get_profile(dino_spec["profile"])
+def _comparison_plans(
+    sets, k: int
+) -> list[tuple[int, object, list[tuple[str, list[tuple[str, str, dict, list[dict], str]]]]]]:
+    """Deterministic per-dataset, per-writer comparison plans shared by writer.py and Stage 4 DINOv2.
 
-    # 1. Collect all participating comparison plans and unique items so each image is decoded ONCE.
-    plans: list[tuple[int, object, dict, dict, dict, list[str], list[str]]] = []
-    unique_items: dict[str, tuple[object, dict]] = {}
+    Each entry is ``(mi, manifest, writer_plans)``, where ``writer_plans`` holds ``(writer_id, comps)``
+    and each comparison is ``(stratum, kind, q_item, known_items, source_id)``. Sharing this plan
+    guarantees both scoring engines evaluate identical writers, reference sets, and source IDs.
+    """
+    plans = []
     for mi, (manifest, items) in enumerate(sets):
         clean = sorted((i for i in items if i["stratum"] == "clean"), key=lambda i: i["item_id"])
         genuine: dict[str, list[dict]] = {}
@@ -233,24 +225,58 @@ def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
         writers = sorted(w for w, g in genuine.items() if len(g) >= k + 1)
         if not writers:
             continue
-        plans.append((mi, manifest, genuine, forged, questioned, strata, writers))
+        writer_plans = []
         for wi, w in enumerate(writers):
             gen = genuine[w]
-            for x in gen:
-                unique_items.setdefault(x["sha256"], (manifest, x))
-            sources = list(gen) + list(forged.get(w, []))
-            if len(writers) > 1:
-                sources.extend(genuine[writers[(wi + 1) % len(writers)]])
-            for src in sources:
-                for s in strata:
-                    q = questioned.get((src["item_id"], s))
-                    if q is not None:
-                        unique_items.setdefault(q["sha256"], (manifest, q))
+            base = gen[:k]
+            comps: list[tuple[str, str, dict, list[dict], str]] = []
 
-    if not unique_items:
+            def add(kind: str, source: dict, known_items: list[dict], _comps=comps, _mi=mi,
+                    _strata=strata, _questioned=questioned) -> None:
+                src_id = f"{_mi}:{source['item_id']}"
+                for s in _strata:
+                    q = _questioned.get((source["item_id"], s))
+                    if q is not None:
+                        _comps.append((s, kind, q, known_items, src_id))
+
+            for g in gen:
+                add("positives", g, [x for x in gen if x is not g][:k])
+            for f in forged.get(w, []):
+                add("skilled-forgery", f, base)
+            if len(writers) > 1:
+                for g in genuine[writers[(wi + 1) % len(writers)]]:
+                    add("other-writer", g, base)
+            if comps:
+                writer_plans.append((w, comps))
+        if writer_plans:
+            plans.append((mi, manifest, writer_plans))
+    return plans
+
+
+def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
+    """Batched strictly-offline DINOv2 MaxSim (+ optional line-quality + handcrafted) comparisons per stratum.
+
+    Features are extracted in bounded 16-image batches and evicted as soon as each item's final
+    writer comparison finishes, keeping host memory bounded to a sliding window of writers even on
+    large corpora while extracting each unique image at most once per dataset.
+    """
+    dino_spec = dino_maxsim.validate_stage4_settings(cfg["dino"])
+    k = int(cfg["score_min_known"])
+    if k < 2:
+        raise dino_maxsim.DinoError(f"min_known must be 2 or more (got {k})")
+    learned = cfg.get("writer_weights")
+    hand_weights = learned["weights"] if learned is not None else None
+    bw = dino_spec["blend_weights"]
+    w_nn, w_h, w_lq = float(bw["neural"]), float(bw["handcrafted"]), float(bw["line_quality"])
+    mode = dino_spec["mode"]
+    agg = dino_spec["aggregation"]
+    lw = dino_spec["layer_weights"]
+    prof = dino_maxsim.get_profile(dino_spec["profile"])
+
+    plans = _comparison_plans(sets, k)
+    if not plans:
         return {}
 
-    # 2. Run ONE batched strictly-offline feature extraction pass (bounded 16-image chunks).
     scorer = cfg.get("dino_scorer")
     if scorer is None:
         scorer = dino_maxsim.DinoScorer(
@@ -264,40 +290,13 @@ def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
             f"scorer profile mismatch: expected '{dino_spec['profile']}' but got '{scorer.profile.name}'"
         )
 
-    nn_cache: dict[str, dict | None] = {}
-    lq_cache: dict[str, dict | None] = {}
-    hand_cache: dict[str, dict | None] = {}
-    ordered_keys = list(unique_items.keys())
-    verified_artifact = False
-    chunk_size = 16
-    for start in range(0, len(ordered_keys), chunk_size):
-        chunk_shas = ordered_keys[start:start + chunk_size]
-        batch_shas: list[str] = []
-        batch_imgs: list[Image.Image] = []
-        for sha in chunk_shas:
-            manifest, item = unique_items[sha]
-            im = _open(manifest, item)
-            if w_h > 0.0:
-                hand_cache[sha] = writer.features(im, cfg)
-            if w_lq > 0.0:
-                lq_cache[sha] = line_quality.features(im)
-            # Pre-check ink presence so a blank dataset item maps cleanly to None.
-            arr = dino_maxsim.prep_otsu(im, height=prof.height, width=prof.width)
-            if float(dino_maxsim.patch_ink_density(arr).max()) > 0.0:
-                batch_shas.append(sha)
-                batch_imgs.append(im)
-            else:
-                nn_cache[sha] = None
-        if batch_imgs:
-            recs = scorer.features_batch(batch_imgs, batch_size=chunk_size)
-            if not verified_artifact:
-                dino_maxsim.verify_artifact_matches_settings(getattr(scorer, "artifact_info", None), dino_spec)
-                verified_artifact = True
-            for sha, rec in zip(batch_shas, recs, strict=True):
-                nn_cache[sha] = rec
-
-    # 3. Score every comparison using the exact locked Stage 4 DINOv2 settings.
-    def score_pair(q_sha: str, k_shas: list[str]) -> float | None:
+    def score_pair(
+        q_sha: str,
+        k_shas: list[str],
+        nn_cache: dict[str, dict | None],
+        hand_cache: dict[str, dict | None],
+        lq_cache: dict[str, dict | None],
+    ) -> float | None:
         q_nn = nn_cache.get(q_sha)
         k_nns = [nn_cache.get(s) for s in k_shas if nn_cache.get(s) is not None]
         if q_nn is None or len(k_nns) < k:
@@ -331,25 +330,65 @@ def _score_comparisons_dino(sets, cfg: dict) -> dict[str, dict[str, list]]:
         return blended
 
     out: dict[str, dict[str, list]] = {}
-    for mi, _manifest, genuine, forged, questioned, strata, writers in plans:
-        for wi, w in enumerate(writers):
-            gen = genuine[w]
-            base_shas = [g["sha256"] for g in gen[:k]]
+    verified_artifact = False
+    chunk_size = 16
+    for _mi, manifest, writer_plans in plans:
+        last_use: dict[str, int] = {}
+        for wi, (_w, comps) in enumerate(writer_plans):
+            for _s, _kind, q_item, known_items, _src_id in comps:
+                last_use[q_item["sha256"]] = wi
+                for ki in known_items:
+                    last_use[ki["sha256"]] = wi
 
-            def add(kind, source, known_shas, w=w, questioned=questioned, strata=strata, mi=mi):
-                for s in strata:
-                    q = questioned.get((source["item_id"], s))
-                    if q is not None:
-                        bucket = out.setdefault(s, {"positives": [], **{t: [] for t in SCORE_NEGATIVES}})
-                        bucket[kind].append((score_pair(q["sha256"], known_shas), w, f"{mi}:{source['item_id']}"))
+        nn_cache: dict[str, dict | None] = {}
+        lq_cache: dict[str, dict | None] = {}
+        hand_cache: dict[str, dict | None] = {}
 
-            for g in gen:
-                add("positives", g, [x["sha256"] for x in gen if x is not g][:k])
-            for f in forged.get(w, []):
-                add("skilled-forgery", f, base_shas)
-            if len(writers) > 1:
-                for g in genuine[writers[(wi + 1) % len(writers)]]:
-                    add("other-writer", g, base_shas)
+        for wi, (w, comps) in enumerate(writer_plans):
+            needed: dict[str, dict] = {}
+            for _s, _kind, q_item, known_items, _src_id in comps:
+                for item in (q_item, *known_items):
+                    sha = item["sha256"]
+                    if sha not in nn_cache and sha not in needed:
+                        needed[sha] = item
+
+            ordered_shas = list(needed.keys())
+            for start in range(0, len(ordered_shas), chunk_size):
+                batch_shas: list[str] = []
+                batch_imgs: list[Image.Image] = []
+                for sha in ordered_shas[start:start + chunk_size]:
+                    im = _open(manifest, needed[sha])
+                    if w_h > 0.0:
+                        hand_cache[sha] = writer.features(im, cfg)
+                    if w_lq > 0.0:
+                        lq_cache[sha] = line_quality.features(im)
+                    # Pre-check ink presence so a blank dataset item maps cleanly to None.
+                    arr = dino_maxsim.prep_otsu(im, height=prof.height, width=prof.width)
+                    if float(dino_maxsim.patch_ink_density(arr).max()) > 0.0:
+                        batch_shas.append(sha)
+                        batch_imgs.append(im)
+                    else:
+                        nn_cache[sha] = None
+                if batch_imgs:
+                    recs = scorer.features_batch(batch_imgs, batch_size=chunk_size)
+                    if not verified_artifact:
+                        dino_maxsim.verify_artifact_matches_settings(getattr(scorer, "artifact_info", None), dino_spec)
+                        verified_artifact = True
+                    for sha, rec in zip(batch_shas, recs, strict=True):
+                        nn_cache[sha] = rec
+
+            for s, kind, q_item, known_items, src_id in comps:
+                bucket = out.setdefault(s, {"positives": [], **{t: [] for t in SCORE_NEGATIVES}})
+                bucket[kind].append((
+                    score_pair(q_item["sha256"], [ki["sha256"] for ki in known_items], nn_cache, hand_cache, lq_cache),
+                    w,
+                    src_id,
+                ))
+
+            for sha in [sha for sha in nn_cache if last_use.get(sha, -1) <= wi]:
+                nn_cache.pop(sha, None)
+                hand_cache.pop(sha, None)
+                lq_cache.pop(sha, None)
     return out
 
 
@@ -388,38 +427,11 @@ def score_comparisons(sets, cfg: dict, pick=None) -> dict[str, dict[str, list]]:
         return result["score"] if pick is None else pick(result)
 
     out: dict[str, dict[str, list]] = {}
-    for mi, (manifest, items) in enumerate(sets):
-        clean = sorted((i for i in items if i["stratum"] == "clean"), key=lambda i: i["item_id"])
-        genuine: dict[str, list[dict]] = {}
-        forged: dict[str, list[dict]] = {}
-        for item in clean:
-            if item["kind"] == "genuine":
-                genuine.setdefault(item["writer_id"], []).append(item)
-            elif item["kind"] == "forgery-skilled":
-                forged.setdefault(item["writer_id"], []).append(item)
-        origin = origins(items)
-        questioned = {(origin[i["item_id"]], i["stratum"]): i for i in items
-                      if i["kind"] in ("genuine", "forgery-skilled")}
-        strata = sorted({i["stratum"] for i in items})
-        writers = sorted(w for w, g in genuine.items() if len(g) >= k + 1)
-        for wi, w in enumerate(writers):
-            gen = genuine[w]
-            base = [feat(manifest, g) for g in gen[:k]]
-
-            def add(kind, source, knowns, w=w, manifest=manifest, questioned=questioned, strata=strata, mi=mi):
-                for s in strata:
-                    q = questioned.get((source["item_id"], s))
-                    if q is not None:
-                        bucket = out.setdefault(s, {"positives": [], **{t: [] for t in SCORE_NEGATIVES}})
-                        bucket[kind].append((score(feat(manifest, q), knowns), w, f"{mi}:{source['item_id']}"))
-
-            for g in gen:
-                add("positives", g, [feat(manifest, x) for x in gen if x is not g][:k])
-            for f in forged.get(w, []):
-                add("skilled-forgery", f, base)
-            if len(writers) > 1:
-                for g in genuine[writers[(wi + 1) % len(writers)]]:
-                    add("other-writer", g, base)
+    for _mi, manifest, writer_plans in _comparison_plans(sets, k):
+        for w, comps in writer_plans:
+            for s, kind, q_item, known_items, src_id in comps:
+                bucket = out.setdefault(s, {"positives": [], **{t: [] for t in SCORE_NEGATIVES}})
+                bucket[kind].append((score(feat(manifest, q_item), [feat(manifest, x) for x in known_items]), w, src_id))
     return out
 
 

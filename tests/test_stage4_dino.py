@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -21,13 +23,13 @@ from test_score import _case
 from test_server import jcall
 
 from forensic_hand import calibrate as cal
-from forensic_hand import cli, dino_maxsim, prereg, release, synth, work
+from forensic_hand import cli, datasets, dino_maxsim, line_quality, prereg, release, synth, work
 from forensic_hand import verify_case as vc
 from forensic_hand.case import Case, CaseError
 from forensic_hand.config import DEFAULTS
 from forensic_hand.report import build_report
 from forensic_hand.server import start_server
-from forensic_hand.validation import dossier_html, run_validation, write_dossier
+from forensic_hand.validation import dossier_html, run_validation, score_comparisons, write_dossier
 
 
 class _SeparatingDinoStub:
@@ -198,10 +200,23 @@ def test_full_stage4_dino_pipeline_case_score_verify_report_and_server(tmp_path:
     assert math.isfinite(score_rec["log10_lr"])
     assert score_rec["score_settings"]["dino"] == dino_spec
 
-    # 2. Standalone zero-dependency verify_case.py passes and recomputes LR + verifies DINOv2 release tie
+    # 2. Standalone zero-dependency verify_case.py passes (both direct and isolated copied script)
     v_res = vc.verify_case(case.path, check_tsa_signature=False)
     assert v_res["status"] == "ok", v_res["problems"]
     assert v_res["summary"]["scores"] == 1
+
+    # Invoke the verify_case.py copied into the case folder in isolated mode (-I) with no package on sys.path
+    iso = subprocess.run(
+        [sys.executable, "-I", str(case.path / "verify_case.py"), "--skip-tsa-signature", "--json", str(case.path)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert iso.returncode == 0, iso.stdout + iso.stderr
+    iso_payload = json.loads(iso.stdout)
+    assert iso_payload["status"] == "ok"
+    assert iso_payload["summary"]["scores"] == 1
 
     # 3. HTML report Section 7 renders DINOv2 engine + pinned SHA-256 digests
     html, data = build_report(case)
@@ -247,10 +262,16 @@ def test_full_stage4_dino_pipeline_case_score_verify_report_and_server(tmp_path:
     case.ledger.append("score.computed", {**score_rec, "score_id": "S9", "dino": bad_dino})
     stripped = {k: v for k, v in score_rec.items() if k != "dino"}
     case.ledger.append("score.computed", {**stripped, "score_id": "S10"})
+    bad_mode = {**score_rec["dino"], "mode": "neural"}
+    case.ledger.append("score.computed", {**score_rec, "score_id": "S11", "dino": bad_mode})
+    bad_agg = {**score_rec["dino"], "aggregation": "mean"}
+    case.ledger.append("score.computed", {**score_rec, "score_id": "S12", "dino": bad_agg})
     v_bad = vc.verify_case(case.path, check_tsa_signature=False)
     assert v_bad["status"] == "problems"
-    assert any("S9" in p and "do not match" in p for p in v_bad["problems"])
+    assert any("S9" in p and "does not match" in p for p in v_bad["problems"])
     assert any("S10" in p and "missing DINOv2 provenance" in p for p in v_bad["problems"])
+    assert any("S11" in p and "does not match" in p for p in v_bad["problems"])
+    assert any("S12" in p and "does not match" in p for p in v_bad["problems"])
 
 
 def test_stage4_dino_refusals_artifact_mismatch_tampering_and_demo(tmp_path: Path):
@@ -374,3 +395,82 @@ def test_stage4_dino_cli_end_to_end(tmp_path: Path, capsys):
         out_sc = capsys.readouterr().out
         assert "Engine: Frozen DINOv2 MaxSim (light / dinov2_vitl14_reg" in out_sc
         assert "LR " in out_sc
+
+
+def test_stage4_dino_validation_equals_case_scoring_and_rejects_fallbacks(tmp_path: Path, monkeypatch):
+    # 1. Exact raw-score parity between validation.score_comparisons (with extra writers in batch)
+    #    and dino_maxsim.compare_images under identical light hybrid settings.
+    synth.generate_dataset(tmp_path / "eq", writers=4, genuine=4, forgeries=2, seed=105, strata=("clean",), writer_prefix="eq")
+    m_path = _as_real(tmp_path / "eq" / "manifest.json")
+    manifest = datasets.load_manifest(m_path)
+    items, _ = datasets.usable_items(manifest, "publish")
+    dino_spec = dino_maxsim.stage4_settings(profile="light", mode="hybrid")
+    stub = _SeparatingDinoStub(profile="light")
+    cfg = {**CFG, "dino": dino_spec, "dino_scorer": stub}
+
+    val_scores = score_comparisons([(manifest, items)], cfg)
+    clean_items = sorted((i for i in items if i["stratum"] == "clean" and i["kind"] == "genuine"), key=lambda i: i["item_id"])
+    w0 = sorted({i["writer_id"] for i in clean_items})[0]
+    w0_gen = [i for i in clean_items if i["writer_id"] == w0]
+    q_item, k_items = w0_gen[0], w0_gen[1:4]
+
+    q_img = Image.open(manifest.folder / q_item["file"]).copy()
+    k_imgs = [Image.open(manifest.folder / ki["file"]).copy() for ki in k_items]
+    bw = dino_spec["blend_weights"]
+    direct = dino_maxsim.compare_images(
+        q_img,
+        k_imgs,
+        scorer=stub,
+        mode=dino_spec["mode"],
+        cfg=cfg,
+        min_known=3,
+        nn_weight=bw["neural"],
+        hand_weight=bw["handcrafted"],
+        lq_weight=bw["line_quality"],
+        layer_weights=dino_spec["layer_weights"],
+        aggregation=dino_spec["aggregation"],
+    )
+    first_val_score = val_scores["clean"]["positives"][0][0]
+    assert first_val_score is not None
+    assert math.isclose(first_val_score, direct["score"], abs_tol=1e-6)
+
+    # 2. Non-fallback guarantee: if line_quality.features fails (returns None) under a hybrid blend,
+    #    validation.score_comparisons returns None (never mixes fallback scores) and work.run_score refuses.
+    monkeypatch.setattr(line_quality, "features", lambda _im: None)
+    fb_scores = score_comparisons([(manifest, items)], cfg)
+    assert all(sc is None for sc, _, _ in fb_scores["clean"]["positives"])
+
+    # 3. Standalone verify_case._calibration_tie fails closed (no AttributeError) on malformed score_settings / dino.
+    import base64
+
+    bad_cal = {"results_sha256": "", "score_settings": ["not-a-dict"]}
+    core = {k: v for k, v in bad_cal.items() if k not in ("created_claimed", "results_sha256")}
+    bad_cal["results_sha256"] = vc.sha256_hex(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    bad_crit = {"calibration_sha256": bad_cal["results_sha256"]}
+    bad_dos = {"tasks": {"lr": {"calibration_sha256": bad_cal["results_sha256"]}}}
+    bundle_list = {
+        "calibration": bad_cal,
+        "files": {
+            "calibration.json": base64.b64encode(json.dumps(bad_cal).encode("utf-8")).decode("ascii"),
+            "criteria.json": base64.b64encode(json.dumps(bad_crit).encode("utf-8")).decode("ascii"),
+            "dossier.json": base64.b64encode(json.dumps(bad_dos).encode("utf-8")).decode("ascii"),
+        },
+    }
+    err_list = vc._calibration_tie(bundle_list)
+    assert err_list is not None and "malformed score settings" in err_list
+
+    bad_cal2 = {"results_sha256": "", "score_settings": {"dino": "not-a-dict"}}
+    core2 = {k: v for k, v in bad_cal2.items() if k not in ("created_claimed", "results_sha256")}
+    bad_cal2["results_sha256"] = vc.sha256_hex(json.dumps(core2, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    bad_crit2 = {"calibration_sha256": bad_cal2["results_sha256"]}
+    bad_dos2 = {"tasks": {"lr": {"calibration_sha256": bad_cal2["results_sha256"]}}}
+    bundle_str = {
+        "calibration": bad_cal2,
+        "files": {
+            "calibration.json": base64.b64encode(json.dumps(bad_cal2).encode("utf-8")).decode("ascii"),
+            "criteria.json": base64.b64encode(json.dumps(bad_crit2).encode("utf-8")).decode("ascii"),
+            "dossier.json": base64.b64encode(json.dumps(bad_dos2).encode("utf-8")).decode("ascii"),
+        },
+    }
+    err_str = vc._calibration_tie(bundle_str)
+    assert err_str is not None and "malformed DINOv2" in err_str

@@ -977,10 +977,11 @@ function scoreDialog() {
       if (!pick.value) return toast("Make a crop of the questioned signature first.", true);
       if (chosen.length !== k) return toast(`Choose exactly ${k} known crops: the calibration was tested with ${k}.`, true);
       go.disabled = true;
+      const dlg = $("#dlgScore");
       const done = await act(() => api("/api/score", { questioned: pick.value, known: chosen, release_id: status.release_id }),
         (s) => `${s.score_id}: LR ${s.lr_text}.`);
       go.disabled = false;
-      if (done) scoreDialog();
+      if (done && dlg.open && go.isConnected) scoreDialog();
     };
     parts.push(
       el("p", { class: "muted", text: `Release ${status.release_id}. Tested conditions: ${status.conditions.strata.join(", ")}; ${status.conditions.dpi.join(" to ")} DPI.${engineNote} The release is checked again for each score.` }),
