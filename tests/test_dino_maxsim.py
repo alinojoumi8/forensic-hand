@@ -666,15 +666,39 @@ def test_offline_loader_integrity_weights_dir_and_device_errors(tmp_path: Path, 
         dino_maxsim.DinoProfile(**{**orig_prof.__dict__, "checkpoint_sha256": ckpt_sha}),
     )
 
-    # 1. Explicit weights_dir beats global torch.hub.get_dir() without mutating TORCH_HOME
+    # 1. Explicit weights_dir beats global torch.hub.get_dir() without mutating TORCH_HOME,
+    #    and loads from an isolated read-only .py-only snapshot (never stale .pyc bytecode).
     prev_env = os.environ.get("TORCH_HOME")
+    seen_snapshot_flags: list[tuple[bool, bool]] = []
+
+    def _checking_hub_load(repo, name, source=None, pretrained=None, verbose=None):
+        hub_called.append(repo)
+        assert source == "local" and pretrained is False
+        snap = Path(repo)
+        assert snap != repo_b
+        assert list(snap.rglob("*.pyc")) == []
+        seen_snapshot_flags.append((sys.dont_write_bytecode, (snap / "hubconf.py").is_file()))
+        return model_holder["model"]
+
+    fake_torch.hub.load = _checking_hub_load
+    # Even if a bogus __pycache__ .pyc exists in repo_b, snapshot excludes it completely
+    (repo_b / "__pycache__").mkdir()
+    (repo_b / "__pycache__" / "hubconf.cpython-311.pyc").write_bytes(b"corrupt-bytecode")
+
     scorer = dino_maxsim.DinoScorer(profile="light", device="cpu", weights_dir=weights_b, local_only=True)
     scorer._load_backbone()
     assert os.environ.get("TORCH_HOME") == prev_env
-    assert hub_called == [str(repo_b)]
+    assert len(hub_called) == 1
+    assert seen_snapshot_flags == [(True, True)]
     assert loaded_fh_bytes == [ckpt_bytes]
     assert scorer.artifact_info["checkpoint_sha256"] == ckpt_sha
     assert scorer.artifact_info["repo_py_tree_sha256"] == tree_sha
+
+    # Empty hub/ subdirectory must not hide provisioned artifacts directly under weights_dir
+    direct_dir = tmp_path / "direct_layout"
+    (direct_dir / "hub").mkdir(parents=True)  # empty!
+    (direct_dir / "checkpoints").mkdir(parents=True)
+    assert dino_maxsim._resolve_hub_dir(fake_torch, direct_dir) == direct_dir
 
     # 2. Invalid explicit device raises DinoError before checkpoint/hub load
     hub_called.clear()
@@ -699,3 +723,50 @@ def test_offline_loader_integrity_weights_dir_and_device_errors(tmp_path: Path, 
     with pytest.raises(dino_maxsim.DinoError, match="model code integrity mismatch"):
         tampered._load_backbone()
     assert hub_called == []
+
+
+def test_pass3_light_paper_transparent_rgba_pillow_bytes_and_cli_guards(tmp_path: Path, capsys):
+    # 1. Near-binary scan with black ink (0) on level-230 light paper must keep paper soft-ink at 0.0
+    #    and preserve enclosed closed-loop detection!
+    arr = np.full((100, 120), 230, dtype=np.uint8)
+    arr[20:80, 20:100] = 0
+    arr[32:68, 32:88] = 230  # clear interior loop on level-230 paper
+    soft, core, is_bin = line_quality.soft_ink_field(Image.fromarray(arr, mode="L"))
+    assert is_bin is True
+    assert float(soft[arr == 230].max()) == 0.0
+    assert not bool(core[arr == 230].any())
+    feat_230 = line_quality.features(Image.fromarray(arr, mode="L"))
+    assert feat_230 is not None and feat_230["values"]["loop_area"] > math.log(0.05)
+
+    # 2. Transparent RGBA PNG with hidden black (0, 0, 0, 0) background must not contribute ink
+    rgba = Image.new("RGBA", (240, 120), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).line([(30, 60), (210, 60)], fill=(15, 15, 15, 255), width=4)
+    white_bg = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
+    assert np.array_equal(dino_maxsim.prep_otsu(rgba), dino_maxsim.prep_otsu(white_bg))
+    s_rgba, c_rgba, _ = line_quality.soft_ink_field(rgba)
+    s_white, c_white, _ = line_quality.soft_ink_field(white_bg)
+    assert np.allclose(s_rgba, s_white, atol=1e-5)
+    assert np.array_equal(c_rgba, c_white)
+
+    # 3. Pillow padded storage byte estimate uses 4 bpp for RGB and LA
+    assert dino_maxsim.estimate_decoded_bytes(100, 100, "RGB") == 40_000
+    assert dino_maxsim.estimate_decoded_bytes(100, 100, "LA") == 40_000
+    assert dino_maxsim.estimate_decoded_bytes(100, 100, "L") == 10_000
+
+    # 4. CLI rejects invalid --nn-weight (nan / out of range) and duplicate known file identities before decode
+    q_path = tmp_path / "q.png"
+    k0_path = tmp_path / "k0.png"
+    _make_signature_image(seed=70).save(q_path)
+    _make_signature_image(seed=71).save(k0_path)
+
+    rc_nan = cli.main([
+        "dino-score", "--questioned", str(q_path),
+        "--known", str(k0_path), str(k0_path), "--min-known", "2", "--nn-weight", "nan",
+    ])
+    assert rc_nan == 2 and "--nn-weight" in capsys.readouterr().err
+
+    rc_dup = cli.main([
+        "dino-score", "--questioned", str(q_path),
+        "--known", str(k0_path), str(k0_path), "--min-known", "2",
+    ])
+    assert rc_dup == 2 and "duplicate" in capsys.readouterr().err

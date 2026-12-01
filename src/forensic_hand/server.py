@@ -205,11 +205,6 @@ class WorkbenchApp:
                             torch_mod = sys.modules["torch"]
                             if torch_mod is not None and torch_mod.cuda.is_available():
                                 torch_mod.cuda.empty_cache()
-                        prev_profile = evicted[-1]
-                        self._dino_scorers[prev_profile] = dino_maxsim.DinoScorer(
-                            profile=prev_profile,
-                            local_only=True,
-                        )
                     raise
                 self._dino_scorers[profile] = scorer
                 return result
@@ -365,9 +360,11 @@ def create_server(case_path, port: int = 0, host: str = "127.0.0.1") -> Workbenc
     """Create the local Workbench HTTP server (loopback 127.0.0.1 by default).
 
     Binding to 0.0.0.0 is supported solely for isolated container deployments that
-    publish the port exclusively on host loopback (e.g. ``-p 127.0.0.1:8765:8765``).
-    Host-header and bearer-token checks guard against CSRF/unauthenticated calls,
-    not network eavesdropping; this HTTP server does not provide transport TLS.
+    publish the port exclusively on host loopback with matching host and container
+    ports (e.g. ``-p 127.0.0.1:8765:8765``), because the Host allowlist requires the
+    browser's port to match the server's bound port. Host-header and bearer-token
+    checks guard against CSRF/unauthenticated calls, not network eavesdropping; this
+    HTTP server does not provide transport TLS.
     """
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError(f"host must be one of {', '.join(ALLOWED_BIND_HOSTS)}")

@@ -1216,12 +1216,26 @@ function dinoDialog() {
           renderInspector();
           toast(`DINOv2 (${result.profile}): ${result.score >= 0 ? "+" : ""}${result.score.toFixed(4)}`);
         }
-        if ($("#dlgDino").open) dinoDialog();
+        if ($("#dlgDino").open) {
+          const activeId = document.activeElement && $("#dlgDino").contains(document.activeElement) ? document.activeElement.id : null;
+          dinoDialog();
+          if (activeId) {
+            const restored = document.getElementById(activeId);
+            if (restored && !restored.disabled) restored.focus();
+          }
+        }
       } catch (error) {
         if (ui.dinoRunId !== runId) return;
         ui.dinoRunning = false;
         toast(error.message, true);
-        if ($("#dlgDino").open) dinoDialog();
+        if ($("#dlgDino").open) {
+          const activeId = document.activeElement && $("#dlgDino").contains(document.activeElement) ? document.activeElement.id : null;
+          dinoDialog();
+          if (activeId) {
+            const restored = document.getElementById(activeId);
+            if (restored && !restored.disabled) restored.focus();
+          }
+        }
       }
     };
 

@@ -34,8 +34,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import math
+import os
+import shutil
+import stat
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,7 +49,7 @@ from PIL import Image
 
 from . import line_quality, writer
 from .config import DEFAULTS
-from .imaging import to_8bit
+from .imaging import on_white
 
 DINO_FEATURE_VERSION = 1
 RAW_SCORE_STATUS = "Raw research score. Not a likelihood ratio. Not validated for casework verdicts."
@@ -62,21 +67,22 @@ MAX_DECODED_BYTES = 512 * 1024 * 1024  # 512 MiB retained + decode/copy headroom
 # Verified SHA-256 tree digest over all 157 .py files in upstream facebookresearch/dinov2 (main).
 EXPECTED_DINOV2_REPO_TREE_SHA256 = "7b3c63adc5bebd6a10fd7b8a98585adc07fd9fe0c498655d1d598b8d29ef1a7c"
 
+# Pillow stores 3-channel and LA modes as 4-byte padded INT32 pixels in libImaging/Storage.c.
 _MODE_BYTES_PER_PIXEL: dict[str, int] = {
     "1": 1,
     "L": 1,
     "P": 1,
-    "LA": 2,
-    "La": 2,
-    "PA": 2,
     "I;16": 2,
     "I;16L": 2,
     "I;16B": 2,
     "I;16N": 2,
-    "RGB": 3,
-    "YCbCr": 3,
-    "LAB": 3,
-    "HSV": 3,
+    "LA": 4,
+    "La": 4,
+    "PA": 4,
+    "RGB": 4,
+    "YCbCr": 4,
+    "LAB": 4,
+    "HSV": 4,
     "RGBA": 4,
     "RGBX": 4,
     "RGBa": 4,
@@ -192,7 +198,7 @@ def prep_otsu(img: Image.Image, height: int = 280, width: int = 560) -> np.ndarr
     """Grey ink on pure white paper, speck-resistant [0.5, 99.5] crop, 1:2 canvas, bicubic resize."""
     if height % PATCH_SIZE != 0 or width % PATCH_SIZE != 0:
         raise DinoError(f"height ({height}) and width ({width}) must be multiples of {PATCH_SIZE}")
-    g = to_8bit(img.copy()).convert("L")
+    g = on_white(img).convert("L")
     if max(g.size) > 1400:
         g.thumbnail((1400, 1400), Image.Resampling.BILINEAR)
     a = np.asarray(g, dtype=np.float32)
@@ -540,14 +546,29 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _has_hub_artifacts(candidate: Path) -> bool:
+    """Return True if candidate holds a local DINOv2 hub repo or checkpoints directory."""
+    if not candidate.is_dir():
+        return False
+    if (candidate / "checkpoints").is_dir():
+        return True
+    return any(d.is_dir() for d in candidate.glob("facebookresearch_dinov2_*"))
+
+
 def _resolve_hub_dir(torch_mod, weights_dir: Path | None) -> Path:
-    """Resolve the Torch Hub directory without reading/mutating process-global TORCH_HOME."""
+    """Resolve the Torch Hub directory without reading/mutating process-global TORCH_HOME.
+
+    Supports both TORCH_HOME-style layouts (``weights_dir/hub/...``) and direct hub layouts
+    (``weights_dir/checkpoints/...``) without letting an empty ``hub/`` hide provisioned artifacts.
+    """
     if weights_dir is not None:
         wd = Path(weights_dir)
         hub_sub = wd / "hub"
-        if hub_sub.is_dir() or not (wd / "checkpoints").is_dir():
+        if _has_hub_artifacts(hub_sub):
             return hub_sub
-        return wd
+        if _has_hub_artifacts(wd):
+            return wd
+        return hub_sub
     return Path(torch_mod.hub.get_dir())
 
 
@@ -567,6 +588,64 @@ def _hash_python_tree(repo_dir: Path) -> tuple[str, int]:
         rel = path.relative_to(repo_dir).as_posix()
         h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest(), len(py_files)
+
+
+@contextlib.contextmanager
+def _verified_source_snapshot(repo_dir: Path, expected_sha: str):
+    """Read every .py file once, verify its SHA-256 tree digest, and stage a read-only source-only snapshot.
+
+    The isolated temporary directory contains zero .pyc/__pycache__ files, sys.dont_write_bytecode
+    is enabled during import, and any previously cached dinov2/hubconf modules are purged so Python's
+    import loader executes strictly the verified .py source files.
+    """
+    root = repo_dir.resolve()
+    py_files = sorted(f for f in repo_dir.rglob("*.py") if f.is_file() or f.is_symlink())
+    if not py_files:
+        raise DinoError(f"offline DINOv2 model repo '{repo_dir}' contains no Python source files")
+    h = hashlib.sha256()
+    staged: list[tuple[str, bytes]] = []
+    hubconf_sha = "unknown"
+    for path in py_files:
+        if path.is_symlink():
+            raise DinoError(f"offline DINOv2 model repo contains disallowed symlink: {path.name}")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise DinoError(f"offline DINOv2 model repo path escapes root: {path.name}")
+        rel = path.relative_to(repo_dir).as_posix()
+        data = path.read_bytes()
+        f_hash = hashlib.sha256(data)
+        h.update(rel.encode("utf-8") + b"\0" + f_hash.digest())
+        if rel == "hubconf.py":
+            hubconf_sha = f_hash.hexdigest()[:16]
+        staged.append((rel, data))
+    tree_sha = h.hexdigest()
+    if expected_sha and tree_sha != expected_sha:
+        raise DinoError(
+            f"offline DINOv2 model code integrity mismatch in '{repo_dir.name}': "
+            f"expected tree SHA-256 {expected_sha[:16]}…, got {tree_sha[:16]}…"
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="fhand-dinov2-"))
+    prev_dont_write = sys.dont_write_bytecode
+    try:
+        for rel, data in staged:
+            dst = tmp_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            os.chmod(dst, stat.S_IREAD)
+        sys.dont_write_bytecode = True
+        importlib.invalidate_caches()
+        for mod_name in [m for m in list(sys.modules) if m == "hubconf" or m == "dinov2" or m.startswith("dinov2.")]:
+            sys.modules.pop(mod_name, None)
+        yield tmp_dir, tree_sha, len(staged), hubconf_sha
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
+        for p in tmp_dir.rglob("*"):
+            try:
+                os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class DinoScorer:
@@ -661,10 +740,11 @@ class DinoScorer:
         target_device = _pick_device(torch, self._requested_device)
 
         try:
-            local_repo, ckpt_path, repo_tree_sha, py_count, hubconf_sha = self._locate_local_artifacts(torch)
+            local_repo, ckpt_path, _, _, _ = self._locate_local_artifacts(torch)
 
-            # Verify and load the canonical checkpoint from one open file handle so a path
-            # replacement between hashing and torch.load cannot swap in unverified bytes.
+            # Verify and load the canonical checkpoint from one open file handle AND stage
+            # an isolated read-only .py-only source snapshot so neither path replacement nor
+            # stale .pyc bytecode can execute unverified code or weights.
             with ckpt_path.open("rb") as fh:
                 h = hashlib.sha256()
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -676,15 +756,21 @@ class DinoScorer:
                         f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
                     )
 
-                # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
-                with contextlib.redirect_stdout(sys.stderr):
-                    model = torch.hub.load(
-                        str(local_repo),
-                        self.profile.backbone,
-                        source="local",
-                        pretrained=False,
-                        verbose=False,
-                    )
+                with _verified_source_snapshot(local_repo, EXPECTED_DINOV2_REPO_TREE_SHA256) as (
+                    snap_dir,
+                    repo_tree_sha,
+                    py_count,
+                    hubconf_sha,
+                ):
+                    # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
+                    with contextlib.redirect_stdout(sys.stderr):
+                        model = torch.hub.load(
+                            str(snap_dir),
+                            self.profile.backbone,
+                            source="local",
+                            pretrained=False,
+                            verbose=False,
+                        )
                 fh.seek(0)
                 state = torch.load(fh, map_location="cpu", weights_only=True)
 
@@ -739,7 +825,10 @@ class DinoScorer:
 
         mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
-        use_bf16 = dev.startswith("cuda") and torch.cuda.is_bf16_supported()
+        use_bf16 = False
+        if dev.startswith("cuda"):
+            with torch.cuda.device(dev):
+                use_bf16 = bool(torch.cuda.is_bf16_supported())
         eff_batch = min(batch_size, 4) if (p.params_millions >= 1000 and not use_bf16) else batch_size
 
         results: list[dict] = []
@@ -763,7 +852,7 @@ class DinoScorer:
                 mask_np = top_mask.cpu().numpy()
 
                 if use_bf16:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    with torch.cuda.device(dev), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         outs = model.get_intermediate_layers(x, n=p.layers, return_class_token=False, norm=True)
                 else:
                     outs = model.get_intermediate_layers(x, n=p.layers, return_class_token=False, norm=True)
@@ -807,7 +896,8 @@ def compare_images(
     """High-level helper: compare a questioned signature image against known signature images.
 
     mode:
-      - "hybrid" (default): 70% DINOv2 Ink-Patch MaxSim (mix3, equal layers)
+      - "hybrid" (default): 70% DINOv2 Ink-Patch MaxSim (mix3; Light defaults to equal layer weights,
+                            Flagship defaults to locked simplex4 layer weights)
                             + 20% native-resolution line-quality (12 micro-kinematics)
                             + 10% handcrafted 12-group writer score.
       - "neural":           100% DINOv2 Ink-Patch MaxSim (defaults to locked simplex4 layer weights).

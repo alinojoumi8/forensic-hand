@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import math
+import os
 import sys
 from pathlib import Path
 
@@ -494,11 +496,30 @@ def cmd_dino_score(args) -> int:
 
     if args.min_known < 2:
         raise DinoError(f"--min-known must be 2 or more (got {args.min_known})")
+    if args.nn_weight is not None and (
+        not math.isfinite(args.nn_weight) or not 0.0 <= args.nn_weight <= 1.0
+    ):
+        raise DinoError(f"--nn-weight must be a finite number between 0 and 1 (got {args.nn_weight})")
     if len(args.known) < args.min_known:
-        raise DinoError(f"the score needs {args.min_known} or more known signatures; it has {len(args.known)}")
+        raise DinoError(f"the score needs {args.min_known} or more distinct known signatures; it has {len(args.known)}")
     max_knowns = 50
     if len(args.known) > max_knowns:
         raise DinoError(f"too many known signatures ({len(args.known)}); maximum is {max_knowns}")
+
+    # Reject repeated file identities (including symlinks/hardlinks) before decoding images.
+    seen_files: list[Path] = []
+    q_path = Path(args.questioned)
+    if not q_path.is_file():
+        raise DinoError(f"signature image not found: {q_path}")
+    seen_files.append(q_path.resolve())
+    for k_str in args.known:
+        kp = Path(k_str)
+        if not kp.is_file():
+            raise DinoError(f"signature image not found: {kp}")
+        k_res = kp.resolve()
+        if any(os.path.samefile(k_res, prev) for prev in seen_files):
+            raise DinoError(f"duplicate signature image path supplied: {kp}; each reference must be a distinct file")
+        seen_files.append(k_res)
 
     hand_weights = None
     if args.weights:

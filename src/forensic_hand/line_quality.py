@@ -28,7 +28,7 @@ from PIL import Image, ImageFilter
 
 from . import clones, writer
 from .config import DEFAULTS
-from .imaging import to_8bit
+from .imaging import on_white
 
 LINE_QUALITY_VERSION = 1
 LOG_RATIO_LIMIT = 2.5
@@ -92,7 +92,7 @@ def soft_ink_field(img: Image.Image) -> tuple[np.ndarray, np.ndarray, bool]:
     Preserves faint feathered stroke-end ink on smartphone photos and greyscale scans while
     flattening uneven paper shadows. Handles pure 0/255 binary scans cleanly.
     """
-    g = to_8bit(img.copy()).convert("L")
+    g = on_white(img).convert("L")
     a = np.asarray(g, dtype=np.float32)
     h, w = a.shape
     if h < 4 or w < 4:
@@ -102,6 +102,8 @@ def soft_ink_field(img: Image.Image) -> tuple[np.ndarray, np.ndarray, bool]:
     # Pure or near-binary scans (e.g., BHSig260) whose unique tones all sit strictly in
     # the dark-ink (<= 50) or light-paper (>= 200) bands need no background subtraction.
     # Intermediate gray shadows (e.g., level 190) go through background estimation below.
+    # Light-paper pixels (>= 200, e.g. level 230) are explicitly zeroed so they never
+    # enter the soft-ink mask (> 0.08) or erase enclosed loops.
     uniq_vals = np.unique(a)
     if (
         uniq_vals.size <= 4
@@ -109,7 +111,7 @@ def soft_ink_field(img: Image.Image) -> tuple[np.ndarray, np.ndarray, bool]:
         and float(a.min()) <= 50.0
         and bool(np.all((uniq_vals <= 50.0) | (uniq_vals >= 200.0)))
     ):
-        soft = np.clip((255.0 - a) / 255.0, 0.0, 1.0)
+        soft = np.where(a >= 200.0, 0.0, np.clip((255.0 - a) / 255.0, 0.0, 1.0)).astype(np.float32)
         return soft, (soft > 0.2), True
 
     # Smooth local paper upper envelope: downsample -> max filter -> Gaussian blur -> upsample.
@@ -233,7 +235,7 @@ def features(img: Image.Image) -> dict | None:
     Discloses source and measured dimensions when downsampling occurs. Returns None when fewer than
     40 ink pixels are detected.
     """
-    g = to_8bit(img.copy()).convert("L")
+    g = on_white(img).convert("L")
     source_size = [int(g.width), int(g.height)]
     resampled = max(g.size) > MAX_MEASURE_DIM
     if resampled:

@@ -258,6 +258,7 @@ def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monk
         # Validation errors return HTTP 400 with plain error
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2"]})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C1", "C2"]})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C2"]})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "mode": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "local_only": "yes"})[0] == 400
@@ -286,9 +287,10 @@ def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monk
         assert "flagship" not in server.app._dino_scorers
         monkeypatch.setattr(dino_maxsim, "DinoScorer", _fake_scorer)
 
-        # Decoded-image byte budget is enforced before decoding stored crops
+        # Decoded-image byte budget is enforced BEFORE decoding any stored crop
         from forensic_hand import work as work_mod
         monkeypatch.setattr(work_mod, "DINO_MAX_DECODED_BYTES", 1024)
+        monkeypatch.setattr(work_mod, "crop_image", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not decode")))
         st_mem, err_mem = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]})
         assert st_mem == 400 and "budget" in err_mem["error"].lower()
         monkeypatch.undo()
