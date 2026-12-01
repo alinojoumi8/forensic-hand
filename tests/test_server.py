@@ -235,12 +235,12 @@ def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monk
         # Read-only: case ledger must NOT change!
         assert len(Case.open(case.path).ledger.entries()) == ledger_before
 
-        # Repeated light call reuses cached scorer (only 1 created for light)
+        # Repeated light call reuses cached scorer (only 1 created for light, strictly offline)
         status2, _ = jcall(server, "POST", "/api/dino", {
             "questioned": "C1", "known": ["C2", "C3", "C4"], "profile": "light",
         })
         assert status2 == 200
-        assert created == [("light", False)]
+        assert created == [("light", True)]
 
         # Flagship neural run + leave-one-out warning when target is a known crop
         status3, res_flag = jcall(server, "POST", "/api/dino", {
@@ -261,6 +261,22 @@ def test_api_dino_runs_read_only_with_light_and_flagship_profiles(tmp_path, monk
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "profile": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "mode": "bad"})[0] == 400
         assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"], "local_only": "yes"})[0] == 400
+        assert jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": [f"K{i}" for i in range(51)]})[0] == 400
+
+        # Tampered crop bytes on disk must be refused before feature extraction (SHA-256 ledger check)
+        crop_rel = Case.open(case.path).state()["crops"][0]["file"]
+        crop_file = case.path / crop_rel
+        orig_bytes = crop_file.read_bytes()
+        import os, stat
+        os.chmod(crop_file, stat.S_IREAD | stat.S_IWRITE)
+        crop_file.write_bytes(b"tampered")
+        try:
+            st_bad, err_bad = jcall(server, "POST", "/api/dino", {"questioned": "C1", "known": ["C2", "C3"]})
+            assert st_bad == 400
+            assert "changed" in err_bad["error"].lower() or "hash" in err_bad["error"].lower() or "match" in err_bad["error"].lower()
+        finally:
+            crop_file.write_bytes(orig_bytes)
+            os.chmod(crop_file, stat.S_IREAD)
     finally:
         server.shutdown()
         server.server_close()

@@ -164,21 +164,24 @@ class WorkbenchApp:
             if not isinstance(profile, str):
                 raise CaseError("profile must be 'light' or 'flagship'")
             dino_maxsim.get_profile(profile)
-            local_only = body.get("local_only", False)
+            local_only = body.get("local_only", True)
             if not isinstance(local_only, bool):
                 raise CaseError("local_only must be true or false")
+            known_ids = body.get("known")
+            if isinstance(known_ids, list) and len(known_ids) > 50:
+                raise CaseError(f"choose at most 50 known crops per screen (got {len(known_ids)})")
             mode = body.get("mode", "hybrid")
             with self._dino_lock:
-                scorer = self._get_dino_scorer(profile, local_only=local_only)
+                scorer = self._get_dino_scorer(profile, local_only=True)
                 result = run_dino_screen(
                     case,
                     body.get("questioned"),
-                    body.get("known"),
+                    known_ids,
                     profile=profile,
                     mode=mode,
                     nn_weight=body.get("nn_weight"),
                     scorer=scorer,
-                    local_only=local_only,
+                    local_only=True,
                 )
                 self._dino_scorers[profile] = scorer
                 return result

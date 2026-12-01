@@ -24,6 +24,7 @@ from .store import StoreError, store_bytes
 MAX_PANELS = 12
 _ID_LIMIT = 40
 DINO_MIN_KNOWN = 2
+DINO_MAX_KNOWN = 50
 DINO_RECOMMENDED_KNOWN = DEFAULTS["score_min_known"]
 DINO_INTERPRETATION_GUIDE = (
     "0.00 means as close to the known crops as they are to each other; "
@@ -536,7 +537,9 @@ def dino_status() -> dict:
         "default_aggregation": dino_maxsim.DEFAULT_AGGREGATION,
         "aggregations": list(dino_maxsim.AGGREGATIONS),
         "min_known": DINO_MIN_KNOWN,
+        "max_known": DINO_MAX_KNOWN,
         "recommended_known": DINO_RECOMMENDED_KNOWN,
+        "offline_only": True,
         "profiles": profiles,
         "install_hint": "pip install -e '.[ml]' (or uv sync --extra ml)",
         "status": dino_maxsim.RAW_SCORE_STATUS,
@@ -554,17 +557,19 @@ def run_dino_screen(
     scorer: dino_maxsim.DinoScorer | None = None,
     device: str = "auto",
     weights_dir=None,
-    local_only: bool = False,
+    local_only: bool = True,
     config: dict | None = None,
 ) -> dict:
-    """Read-only DINOv2 Ink-Patch MaxSim research screen on ledger-verified case crops.
+    """Read-only offline DINOv2 Ink-Patch MaxSim research screen on ledger-verified case crops.
 
-    Does NOT write to the case ledger and does NOT produce a calibrated likelihood ratio.
+    Does NOT write to the case ledger, NEVER accesses the network, and does NOT produce a calibrated LR.
     """
     if not isinstance(questioned, str) or not questioned:
         raise CaseError("choose a questioned crop to screen")
     if not isinstance(known, list) or len(known) < DINO_MIN_KNOWN:
         raise CaseError(f"choose at least {DINO_MIN_KNOWN} known crops for the DINOv2 screen")
+    if len(known) > DINO_MAX_KNOWN:
+        raise CaseError(f"choose at most {DINO_MAX_KNOWN} known crops per screen (got {len(known)})")
     if any(not isinstance(cid, str) or not cid for cid in known):
         raise CaseError("each known crop must be a valid crop id")
 

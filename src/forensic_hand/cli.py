@@ -492,18 +492,40 @@ def cmd_dino_score(args) -> int:
     if not args.questioned or not args.known:
         raise DinoError("give --questioned FILE and --known FILE... (or use --list-profiles)")
 
+    if args.min_known < 2:
+        raise DinoError(f"--min-known must be 2 or more (got {args.min_known})")
+    max_knowns = 50
+    if len(args.known) > max_knowns:
+        raise DinoError(f"too many known signatures ({len(args.known)}); maximum is {max_knowns}")
+
     hand_weights = None
     if args.weights:
         loaded = wt.load(args.weights)
         hand_weights = loaded["weights"]
 
+    max_total_pixels = 250_000_000  # ~750 MB uncompressed RGB cap across all inputs
+    seen_pixels = 0
+
     def _load_img(path_str: str) -> Image.Image:
+        nonlocal seen_pixels
         path = Path(path_str)
         if not path.is_file():
             raise DinoError(f"signature image not found: {path}")
-        with Image.open(path) as im:
-            im.load()
-            return im.copy()
+        try:
+            with Image.open(path) as im:
+                w_px, h_px = im.size
+                seen_pixels += int(w_px) * int(h_px)
+                if seen_pixels > max_total_pixels:
+                    raise DinoError(
+                        f"cumulative image size exceeds {max_total_pixels // 1_000_000} megapixels at {path}; "
+                        "crop signatures tightly or compare fewer references at once"
+                    )
+                im.load()
+                return im.copy()
+        except DinoError:
+            raise
+        except Exception as exc:
+            raise DinoError(f"cannot read signature image {path}: {exc}") from exc
 
     q_img = _load_img(args.questioned)
     k_imgs = [_load_img(p) for p in args.known]
@@ -511,7 +533,7 @@ def cmd_dino_score(args) -> int:
         profile=args.profile,
         device=args.device,
         weights_dir=args.weights_dir,
-        local_only=args.local_only,
+        local_only=True,
     )
     res = dino_maxsim.compare_images(
         q_img,
@@ -533,7 +555,8 @@ def cmd_dino_score(args) -> int:
     _say(f"  Neural MaxSim score:   {res['neural']['score']:+.4f}  (knowns: {res['neural']['known_count']}, weight: {w.get('neural', 1.0):.0%})")
     if res.get("line_quality") is not None:
         lq = res["line_quality"]
-        _say(f"  Native Line-Quality:   {lq['score']:+.4f}  (12 micro-kinematics, weight: {w.get('line_quality', 0.0):.0%})")
+        res_note = f"<= {lq.get('max_dim_px', 900)} px, {lq.get('resampled_count', 0)} resampled"
+        _say(f"  Line-Quality (12):     {lq['score']:+.4f}  ({res_note}, weight: {w.get('line_quality', 0.0):.0%})")
         worst = sorted(lq["features"].items(), key=lambda kv: kv[1]["score"])[:3]
         cues = ", ".join(f"{k}={v['score']:+.2f}" for k, v in worst)
         _say(f"    most divergent cues: {cues}")

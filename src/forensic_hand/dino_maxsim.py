@@ -1,7 +1,7 @@
 """Frozen Multi-Layer DINOv2 Ink-Patch MaxSim signature scorer (optional ML research module).
 
 Supports two locked, versioned profiles using frozen Apache 2.0 Meta DINOv2-with-registers
-backbones (zero fine-tuning -> no cross-domain overfitting across scripts, pens, or DPIs):
+backbones (zero backbone fine-tuning; generalization evaluated on the recorded benchmark sets):
 
   - "light"    (default): dinov2_vitl14_reg (304M) @ 280x560, layers (14, 16, 17, 19)
   - "flagship" (local GPU): dinov2_vitg14_reg (1.1B) @ 280x560, layers (25, 27, 29, 31)
@@ -31,8 +31,11 @@ calibrated and released through Stage 4 (fhand prereg / calibrate / validate / r
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import math
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,6 +75,8 @@ class DinoProfile:
     layers: tuple[int, ...]
     layer_weights_equal: tuple[float, ...]
     layer_weights_simplex4: tuple[float, ...]
+    checkpoint_filename: str = ""
+    checkpoint_sha256: str = ""
     hybrid_layer_weights: str = "equal"
     hybrid_nn_weight: float = 0.70
     hybrid_hand_weight: float = 0.10
@@ -90,6 +95,8 @@ PROFILES: dict[str, DinoProfile] = {
         layers=(14, 16, 17, 19),
         layer_weights_equal=(0.25, 0.25, 0.25, 0.25),
         layer_weights_simplex4=(0.49118, 0.25947, 0.16532, 0.08403),
+        checkpoint_filename="dinov2_vitl14_reg4_pretrain.pth",
+        checkpoint_sha256="36e4deffbaef061a2576705b0c36f93621e2ae20bf6274694821b0b492551b51",
         hybrid_layer_weights="equal",
         hybrid_nn_weight=0.70,
         hybrid_hand_weight=0.10,
@@ -105,6 +112,8 @@ PROFILES: dict[str, DinoProfile] = {
         layers=(25, 27, 29, 31),
         layer_weights_equal=(0.25, 0.25, 0.25, 0.25),
         layer_weights_simplex4=(0.65400, 0.29117, 0.05483, 0.00000),
+        checkpoint_filename="dinov2_vitg14_reg4_pretrain.pth",
+        checkpoint_sha256="746ecb8c6301c645c5c855be91687d274587d6e48fdaec4a729753160b34a283",
         hybrid_layer_weights="simplex4",
         hybrid_nn_weight=0.70,
         hybrid_hand_weight=0.10,
@@ -156,10 +165,11 @@ def prep_otsu(img: Image.Image, height: int = 280, width: int = 560) -> np.ndarr
     a = np.asarray(g, dtype=np.float32)
 
     t = otsu_threshold(a)
-    ink = a < t
-    if not ink.any():
-        # Pure 0/255 binary scans (e.g. BHSig260): Otsu threshold is 0, ink pixels are 0.
-        ink = a <= t
+    # Inclusive Otsu dark class (matches histogram cumulative class 0 and handles 0/255 binary scans).
+    ink = a <= t
+    if float(a.min()) == float(a.max()):
+        # Flat constant image (e.g. pure white paper) contains no ink stroke contrast.
+        ink = np.zeros_like(a, dtype=bool)
     ys, xs = np.nonzero(ink)
     if xs.size >= 20:
         x0, x1 = np.percentile(xs, [0.5, 99.5]).astype(int)
@@ -338,6 +348,8 @@ def compare(
     Returns the same explainable per-layer log-ratio structure as writer.compare():
     0 means as close to the knowns as the knowns are to each other; below 0 means farther away.
     """
+    if min_known < 2:
+        raise DinoError(f"min_known must be 2 or more; spread needs at least two known signatures (got {min_known})")
     if len(knowns) < min_known:
         raise DinoError(f"the score needs {min_known} or more known signatures; it has {len(knowns)}")
     if aggregation not in AGGREGATIONS:
@@ -474,22 +486,35 @@ def _pick_device(torch_mod, requested: str) -> str:
     return requested
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class DinoScorer:
-    """Lazy-loading frozen DINOv2 ink-patch feature extractor supporting 'light' and 'flagship' profiles."""
+    """Lazy-loading offline frozen DINOv2 ink-patch extractor supporting 'light' and 'flagship' profiles.
+
+    Never performs network downloads during scoring: requires pre-provisioned local DINOv2 hub code
+    and the verified canonical checkpoint matching profile.checkpoint_sha256.
+    """
 
     def __init__(
         self,
         profile: str = DEFAULT_PROFILE,
         device: str = "auto",
         weights_dir: str | Path | None = None,
-        local_only: bool = False,
+        local_only: bool = True,
     ) -> None:
         self.profile = get_profile(profile)
         self._requested_device = device
         self._weights_dir = Path(weights_dir) if weights_dir else None
-        self._local_only = local_only
+        self._local_only = bool(local_only)
         self._backbone = None
         self._device: str | None = None
+        self._artifact_info: dict[str, str] | None = None
 
     @property
     def device(self) -> str:
@@ -497,6 +522,10 @@ class DinoScorer:
             torch, _ = _import_torch()
             self._device = _pick_device(torch, self._requested_device)
         return self._device
+
+    @property
+    def artifact_info(self) -> dict[str, str] | None:
+        return dict(self._artifact_info) if self._artifact_info else None
 
     def _load_backbone(self):
         if self._backbone is not None:
@@ -506,38 +535,57 @@ class DinoScorer:
 
         prev_torch_home = os.environ.get("TORCH_HOME")
         if self._weights_dir is not None:
-            self._weights_dir.mkdir(parents=True, exist_ok=True)
             os.environ["TORCH_HOME"] = str(self._weights_dir)
 
         try:
             hub_dir = Path(torch.hub.get_dir())
-            local_repo = None
-            for cand in hub_dir.glob("facebookresearch_dinov2_*"):
-                if cand.is_dir():
-                    local_repo = cand
-                    break
+            # Prefer exact deterministic hub directory ordering
+            cands = sorted(d for d in hub_dir.glob("facebookresearch_dinov2_*") if d.is_dir())
+            local_repo = next((d for d in cands if d.name == "facebookresearch_dinov2_main"), cands[0] if cands else None)
+            if local_repo is None:
+                raise DinoError(
+                    f"offline DINOv2 model repo not found in {hub_dir}. "
+                    "Scoring never downloads over the network; pre-provision facebookresearch/dinov2 locally first."
+                )
 
-            if self._local_only:
-                if local_repo is None:
-                    raise DinoError(
-                        f"offline mode (--local-only) requested, but no cached DINOv2 repo was found in {hub_dir}"
-                    )
-                ckpt_dir = hub_dir / "checkpoints"
-                matches = list(ckpt_dir.glob(f"{self.profile.backbone}*pretrain*.pth")) if ckpt_dir.is_dir() else []
-                if not matches:
-                    raise DinoError(
-                        f"offline mode (--local-only) requested, but cached weights for "
-                        f"'{self.profile.backbone}' were not found in {ckpt_dir}"
-                    )
-                model = torch.hub.load(str(local_repo), self.profile.backbone, source="local", verbose=False)
-            elif local_repo is not None:
-                model = torch.hub.load(str(local_repo), self.profile.backbone, source="local", verbose=False)
-            else:
-                model = torch.hub.load("facebookresearch/dinov2", self.profile.backbone, verbose=False)
+            ckpt_path = hub_dir / "checkpoints" / self.profile.checkpoint_filename
+            if not ckpt_path.is_file():
+                raise DinoError(
+                    f"canonical checkpoint '{self.profile.checkpoint_filename}' not found in {ckpt_path.parent}. "
+                    "Scoring never downloads over the network; place the verified weights file there first."
+                )
+
+            actual_sha = _sha256_file(ckpt_path)
+            if self.profile.checkpoint_sha256 and actual_sha != self.profile.checkpoint_sha256:
+                raise DinoError(
+                    f"checkpoint integrity mismatch for '{ckpt_path.name}': "
+                    f"expected SHA-256 {self.profile.checkpoint_sha256[:16]}…, got {actual_sha[:16]}…"
+                )
+
+            hubconf = local_repo / "hubconf.py"
+            repo_sha = _sha256_file(hubconf)[:16] if hubconf.is_file() else "unknown"
+
+            # Keep Torch Hub messages off stdout (protects --json output) and strictly disable pretrained downloads.
+            with contextlib.redirect_stdout(sys.stderr):
+                model = torch.hub.load(
+                    str(local_repo),
+                    self.profile.backbone,
+                    source="local",
+                    pretrained=False,
+                    verbose=False,
+                )
+            state = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+            model.load_state_dict(state, strict=True)
+            self._artifact_info = {
+                "repo": local_repo.name,
+                "hubconf_sha256_16": repo_sha,
+                "checkpoint": ckpt_path.name,
+                "checkpoint_sha256": actual_sha,
+            }
         except DinoError:
             raise
         except Exception as exc:
-            raise DinoError(f"failed to load DINOv2 backbone '{self.profile.backbone}': {exc}") from exc
+            raise DinoError(f"failed to load local DINOv2 backbone '{self.profile.backbone}': {exc}") from exc
         finally:
             if self._weights_dir is not None:
                 if prev_torch_home is None:
@@ -554,7 +602,12 @@ class DinoScorer:
         """Extract normalized top-K ink patch embeddings for one signature image."""
         return self.features_batch([img])[0]
 
-    def features_batch(self, imgs: list[Image.Image], batch_size: int = 16) -> list[dict]:
+    def features_batch(
+        self,
+        imgs: list[Image.Image],
+        batch_size: int = 16,
+        labels: list[str] | None = None,
+    ) -> list[dict]:
         """Extract normalized top-K ink patch embeddings for a list of signature images."""
         if not imgs:
             return []
@@ -565,6 +618,10 @@ class DinoScorer:
 
         arrs = [prep_otsu(im, height=p.height, width=p.width) for im in imgs]
         inks = [patch_ink_density(a, patch_size=PATCH_SIZE) for a in arrs]
+        for idx, dens in enumerate(inks):
+            if float(dens.max()) <= 0.0:
+                tag = labels[idx] if (labels and idx < len(labels)) else f"image #{idx + 1}"
+                raise DinoError(f"{tag} has no detectable ink; crop a visible signature before scoring")
 
         mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
         std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
@@ -585,6 +642,7 @@ class DinoScorer:
                 k_sel = min(MAX_INK_PATCHES, pink.shape[1])
                 top_vals, top_idx = torch.topk(pink, k=k_sel, dim=1)
                 top_mask = top_vals > INK_PATCH_THRESHOLD
+                # Sparse-ink fallback ONLY when nonzero ink exists (zero-ink crops were rejected above).
                 empty = ~top_mask.any(dim=1)
                 if empty.any():
                     top_mask[empty, 0] = True
@@ -644,6 +702,8 @@ def compare_images(
         raise DinoError(f"unknown mode '{mode}'; choose 'hybrid' or 'neural'")
     cfg_use = dict(cfg or DEFAULTS)
     k_min = cfg_use["score_min_known"] if min_known is None else min_known
+    if k_min < 2:
+        raise DinoError(f"min_known must be 2 or more; spread needs at least two known signatures (got {k_min})")
     if len(known_imgs) < k_min:
         raise DinoError(f"the score needs {k_min} or more known signatures; it has {len(known_imgs)}")
 
@@ -652,6 +712,7 @@ def compare_images(
     )
     all_recs = scorer.features_batch([questioned_img, *known_imgs])
     nn_res = compare(all_recs[0], all_recs[1:], min_known=k_min, layer_weights=lw, aggregation=aggregation)
+    artifact = getattr(scorer, "artifact_info", None)
 
     if mode == "neural":
         return {
@@ -661,6 +722,7 @@ def compare_images(
             "weights": {"neural": 1.0, "handcrafted": 0.0, "line_quality": 0.0},
             "profile": scorer.profile.name,
             "backbone": scorer.profile.backbone,
+            "artifact": artifact,
             "device": scorer.device,
             "neural": nn_res,
             "handcrafted": None,
@@ -719,6 +781,7 @@ def compare_images(
         "weights": eff_weights,
         "profile": scorer.profile.name,
         "backbone": scorer.profile.backbone,
+        "artifact": artifact,
         "device": scorer.device,
         "neural": nn_res,
         "handcrafted": hand_res,

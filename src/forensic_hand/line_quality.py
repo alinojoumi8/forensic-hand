@@ -217,14 +217,21 @@ def _loop_geometry(mask: np.ndarray, width_px: float) -> tuple[float, float]:
     return area_share, mean_noncirc
 
 
-def features(img: Image.Image) -> dict | None:
-    """Extract 12 native-resolution line-quality & micro-kinematics features from one signature crop.
+MAX_MEASURE_DIM = 900
 
-    Returns None when the crop has fewer than 40 detectable ink pixels.
+
+def features(img: Image.Image) -> dict | None:
+    """Extract 12 line-quality & micro-kinematics features from one signature crop (capped at <=900 px).
+
+    Discloses source and measured dimensions when downsampling occurs. Returns None when fewer than
+    40 ink pixels are detected.
     """
     g = to_8bit(img.copy()).convert("L")
-    if max(g.size) > 900:
-        g.thumbnail((900, 900), Image.Resampling.BILINEAR)
+    source_size = [int(g.width), int(g.height)]
+    resampled = max(g.size) > MAX_MEASURE_DIM
+    if resampled:
+        g.thumbnail((MAX_MEASURE_DIM, MAX_MEASURE_DIM), Image.Resampling.BILINEAR)
+    measured_size = [int(g.width), int(g.height)]
     soft, core, is_binary = soft_ink_field(g)
     full_mask = core | (soft > 0.08)
     ink_pixels = int(full_mask.sum())
@@ -340,6 +347,9 @@ def features(img: Image.Image) -> dict | None:
         "version": LINE_QUALITY_VERSION,
         "ink_pixels": ink_pixels,
         "is_binary": is_binary,
+        "source_size": source_size,
+        "measured_size": measured_size,
+        "resampled": resampled,
         "values": {
             "feather_share": feather_share,
             "end_taper_dark": end_taper_dark,
@@ -409,9 +419,13 @@ def compare(
             "weight": round(w, 5),
         }
 
+    resampled_count = sum(1 for rec in (questioned, *knowns) if rec.get("resampled"))
     return {
         "score": round(-lr_sum, 6),
         "features": details,
         "known_count": len(knowns),
+        "max_dim_px": MAX_MEASURE_DIM,
+        "questioned_size": questioned.get("measured_size"),
+        "resampled_count": resampled_count,
         "version": LINE_QUALITY_VERSION,
     }

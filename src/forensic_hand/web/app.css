@@ -238,9 +238,7 @@ table.pairs th, table.pairs td { text-align: left; padding: 5px 8px; border-bott
 .dino-score-num.mid { color: var(--notice); }
 .dino-score-num.neg { color: var(--warning); }
 .dino-meta-row { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
-.dino-meter { position: relative; height: 10px; border-radius: 5px; background: linear-gradient(90deg, #5e2c22 0%, #3a3424 71%, #234532 100%); margin: 10px 0 4px; border: 1px solid var(--line); }
-.dino-meter-zero { position: absolute; top: -3px; bottom: -3px; left: 71.43%; width: 2px; background: var(--fg); opacity: .75; }
-.dino-meter-dot { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg); transform: translate(-50%, -50%); }
+.dino-meter-canvas { display: block; width: 100%; height: 22px; margin: 8px 0 4px; border-radius: 5px; }
 .dino-meter-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--dim); margin-bottom: 8px; font-variant-numeric: tabular-nums; }
 .dino-warn { border: 1px solid rgba(255, 143, 99, .38); background: rgba(255, 143, 99, .08); padding: 6px 9px; border-radius: 6px; font-size: 12px; margin: 6px 0; }
 .dino-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0 4px; }

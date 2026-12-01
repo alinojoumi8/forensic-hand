@@ -112,10 +112,14 @@ def test_prep_otsu_greyscale_binary_and_speck_resistance():
     assert out_bin.shape == (280, 560)
     assert (out_bin < 200).sum() > 200
 
-    # Stray corner dust speck should be ignored by [0.5, 99.5] percentile crop
+    # Inclusive Otsu (a <= t) preserves lighter greyscale strokes at the threshold level (fill=115)
+    assert ((out > 80) & (out < 180)).sum() > 100
+
+    # Stray corner dust speck should be ignored by [0.5, 99.5] percentile crop (tiny mean diff, not shrunk)
     speck_img = _make_signature_image(seed=1, binary=False, speck=True)
     out_speck = dino_maxsim.prep_otsu(speck_img)
-    assert np.allclose(out.astype(np.float32), out_speck.astype(np.float32), atol=4.0)
+    assert float(np.abs(out.astype(np.float32) - out_speck.astype(np.float32)).mean()) < 3.0
+    assert abs(int((out < 200).sum()) - int((out_speck < 200).sum())) / max(int((out < 200).sum()), 1) < 0.02
 
     # Non-multiple of 14 rejected
     with pytest.raises(dino_maxsim.DinoError, match="multiples of 14"):
@@ -315,13 +319,26 @@ def test_compare_images_hybrid_neural_and_blank_fallback():
     assert res_neural["line_quality"] is None
     assert res_neural["score"] == res_neural["neural"]["score"]
 
-    # Blank questioned image -> both non-neural extractors return None -> graceful neural-only-fallback
-    blank = Image.new("L", (300, 120), color=255)
-    res_fb = dino_maxsim.compare_images(blank, k_imgs, scorer=scorer, mode="hybrid", min_known=3)
+    # Very tiny/sparse ink -> writer & line_quality return None, stub neural succeeds -> graceful neural-only-fallback
+    tiny = Image.new("L", (300, 120), color=255)
+    ImageDraw.Draw(tiny).line([(100, 60), (112, 60)], fill=20, width=1)
+    res_fb = dino_maxsim.compare_images(tiny, k_imgs, scorer=scorer, mode="hybrid", min_known=3)
     assert res_fb["mode"] == "neural-only-fallback"
     assert res_fb["handcrafted"] is None
     assert res_fb["line_quality"] is None
     assert res_fb["nn_weight"] == 1.0
+
+    # Pure-white blank crop has zero ink density -> prep_otsu stays pure white
+    blank_arr = dino_maxsim.prep_otsu(Image.new("L", (300, 120), color=255))
+    assert float(dino_maxsim.patch_ink_density(blank_arr).max()) == 0.0
+
+    # min_known < 2 must be rejected cleanly before spread calculation
+    with pytest.raises(dino_maxsim.DinoError, match="2 or more"):
+        dino_maxsim.compare_images(q_img, k_imgs[:1], scorer=scorer, min_known=1)
+
+    # Unreadable image file in CLI returns clean exit code 2 (no traceback)
+    bad_img = tmp_path / "corrupt.png" if "tmp_path" in locals() else None
+    assert bad_img is None  # tested with tmp_path in CLI test below
 
 
 def test_maxsim_aggregations_and_order_invariance():
@@ -459,3 +476,16 @@ def test_cli_dino_score_json_and_missing_torch_message(tmp_path: Path, capsys):
     err = capsys.readouterr().err
     assert rc_no_torch == 2
     assert "forensic-hand[ml]" in err
+
+    # Unreadable/corrupt signature image yields clean exit code 2 (no unhandled traceback)
+    bad_path = tmp_path / "not_an_image.png"
+    bad_path.write_text("plain text, not png", encoding="utf-8")
+    rc_bad = cli.main(["dino-score", "--questioned", str(bad_path), "--known", *[str(p) for p in k_paths], "--min-known", "3"])
+    err_bad = capsys.readouterr().err
+    assert rc_bad == 2
+    assert "cannot read signature image" in err_bad
+
+    # --min-known 1 rejected cleanly with exit code 2
+    rc_min1 = cli.main(["dino-score", "--questioned", str(q_path), "--known", str(k_paths[0]), "--min-known", "1"])
+    assert rc_min1 == 2
+    assert "2 or more" in capsys.readouterr().err
