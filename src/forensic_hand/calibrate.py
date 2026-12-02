@@ -168,6 +168,27 @@ def labelled_scores(sets, cfg: dict, propositions: str, strata=None) -> dict:
             "same": same, "diff": diff}
 
 
+def _scored_items(sets, scored_sources: set[str], used_writers: set[str], used_strata: set[str],
+                  propositions: str) -> list[tuple[object, dict]]:
+    """Return only items that actually participated as scored questioned items or clean genuine knowns."""
+    from .validation import origins
+
+    allowed_kinds = {"genuine", "forgery-skilled"} if propositions == "skilled-forgery" else {"genuine"}
+    out = []
+    for mi, (manifest, its) in enumerate(sets):
+        orig = origins(its)
+        for item in its:
+            kind = item.get("kind")
+            if kind not in allowed_kinds:
+                continue
+            stratum = item.get("stratum")
+            is_known = stratum == "clean" and kind == "genuine" and item["writer_id"] in used_writers
+            is_questioned = stratum in used_strata and f"{mi}:{orig[item['item_id']]}" in scored_sources
+            if is_known or is_questioned:
+                out.append((manifest, item))
+    return out
+
+
 def calibrate(manifest_paths, propositions: str, config: dict | None = None, strata=None) -> dict:
     """Fit a calibration on labelled data whose licence and consent allow the use "calibrate"."""
     cfg = dict(config or DEFAULTS)
@@ -198,21 +219,16 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
     dpis = sorted({int(v) for i in items for v in (i.get("dpi") or [])})
     used_strata = set(scores["strata"])
     used_writers = set(writers)
-    captures = sorted({
-        str(i.get("capture"))
-        for i in items
-        if i.get("capture") and i["stratum"] in used_strata and i["writer_id"] in used_writers
-    })
+    scored_sources = {c[2] for c in same} | {c[2] for c in diff}
+    participating = _scored_items(sets, scored_sources, used_writers, used_strata, propositions)
+    captures = sorted({str(item.get("capture")) for _, item in participating if item.get("capture")})
     photo_extra: dict = {}
     if "photo" in captures:
         short_sides = []
-        for manifest, its in sets:
-            for item in its:
-                if (item.get("capture") == "photo"
-                        and item["stratum"] in used_strata
-                        and item["writer_id"] in used_writers):
-                    with Image.open(manifest.folder / item["file"]) as im:
-                        short_sides.append(min(im.size))
+        for manifest, item in participating:
+            if item.get("capture") == "photo":
+                with Image.open(manifest.folder / item["file"]) as im:
+                    short_sides.append(min(im.size))
         if short_sides:
             photo_extra["min_crop_px"] = int(min(short_sides))
     learned = cfg.get("writer_weights")

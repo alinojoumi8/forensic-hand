@@ -183,11 +183,21 @@ def test_stage4_photo_full_pipeline_no_dpi_and_exif72_and_refusals(tmp_path: Pat
     assert json.loads(iso.stdout)["status"] == "ok"
 
     # 4. Case scoring ALSO succeeds on phone photos with dummy EXIF 72 DPI (IMG-DPI-LOW)
+    #    AND standalone isolated verify_case.py passes on case_72 as well.
     case_72 = _make_phone_case(tmp_path / "case_72", dpi=(72, 72))
     assert any(f["code"] == "IMG-DPI-LOW" for f in case_72.state()["files"]["Q1"]["findings"])
     rel72 = work.add_release(case_72, rel_path.read_bytes())
     score72 = work.run_score(case_72, "C1", ["C2", "C3", "C4"], rel72["release_id"], scorer=stub)
     assert score72["score_id"] == "S1"
+    iso72 = subprocess.run(
+        [sys.executable, "-I", str(case_72.path / "verify_case.py"), "--skip-tsa-signature", "--json", str(case_72.path)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert iso72.returncode == 0, iso72.stdout + iso72.stderr
+    assert json.loads(iso72.stdout)["status"] == "ok"
 
     # 5. Undersized crop (< min_crop_px) is strictly refused even under a photo release
     case_tiny = _make_phone_case(tmp_path / "case_tiny", dpi=None, tiny_q=True)
@@ -207,3 +217,42 @@ def test_stage4_photo_full_pipeline_no_dpi_and_exif72_and_refusals(tmp_path: Pat
     }
     tie_err = vc._calibration_tie(bad_bundle)
     assert tie_err is not None and "photo captures" in tie_err
+
+
+def test_unscored_other_kind_photo_cannot_pollute_min_crop_px_or_release_captures(tmp_path: Path):
+    synth.generate_dataset(tmp_path / "cal", writers=4, genuine=4, forgeries=3, seed=211, strata=("clean",), writer_prefix="uc")
+    synth.generate_dataset(tmp_path / "test", writers=3, genuine=4, forgeries=3, seed=212, strata=("clean",), writer_prefix="ut")
+    cal_m = _as_real_photo(tmp_path / "cal" / "manifest.json")
+    scan_m = _as_real(tmp_path / "test" / "manifest.json")
+
+    # Add an unscored tiny 8x8 kind="other" photo item to BOTH manifests
+    for m_path in (cal_m, scan_m):
+        tiny = m_path.parent / "tiny_other.png"
+        Image.new("L", (8, 8), 255).save(tiny)
+        data = json.loads(m_path.read_text(encoding="utf-8"))
+        w0 = data["items"][0]["writer_id"]
+        data["items"].append({
+            "item_id": "unscored-tiny-other",
+            "file": "tiny_other.png",
+            "sha256": vc.hash_file(tiny)["sha256"],
+            "size": tiny.stat().st_size,
+            "writer_id": w0,
+            "kind": "other",
+            "stratum": "clean",
+            "capture": "photo",
+            "dpi": None,
+        })
+        m_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    dino_spec = dino_maxsim.stage4_settings(profile="light", mode="hybrid")
+    stub = _SeparatingDinoStub(profile="light")
+    cfg = {**CFG, "dino": dino_spec, "dino_scorer": stub}
+
+    # 1. Tiny 8x8 kind="other" photo must NOT pull calibration min_crop_px down to 8
+    calibration = cal.calibrate([cal_m], "skilled-forgery", config=cfg)
+    assert calibration["conditions"]["min_crop_px"] > 8
+
+    # 2. Tiny kind="other" photo in a non-photo test set must NOT make lr["captures"] include "photo"
+    dos_scan = run_validation([scan_m], purpose="publish", config=cfg, calibration=calibration, tasks=["writer-score"])
+    assert "photo" not in dos_scan["tasks"]["lr"]["captures"]
+    assert dos_scan["tasks"]["lr"]["captures"] == ["synthetic"]
