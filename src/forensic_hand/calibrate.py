@@ -30,6 +30,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from . import TOOL_NAME, __version__, dino_maxsim, metrics, writer
 from .config import DEFAULTS
@@ -195,6 +196,25 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
     fitted_diff = [min(upper, max(lower, v)) for v in raw_diff]
     items = [i for _, its in sets for i in its]
     dpis = sorted({int(v) for i in items for v in (i.get("dpi") or [])})
+    used_strata = set(scores["strata"])
+    used_writers = set(writers)
+    captures = sorted({
+        str(i.get("capture"))
+        for i in items
+        if i.get("capture") and i["stratum"] in used_strata and i["writer_id"] in used_writers
+    })
+    photo_extra: dict = {}
+    if "photo" in captures:
+        short_sides = []
+        for manifest, its in sets:
+            for item in its:
+                if (item.get("capture") == "photo"
+                        and item["stratum"] in used_strata
+                        and item["writer_id"] in used_writers):
+                    with Image.open(manifest.folder / item["file"]) as im:
+                        short_sides.append(min(im.size))
+        if short_sides:
+            photo_extra["min_crop_px"] = int(min(short_sides))
     learned = cfg.get("writer_weights")
     demo = any(d["synthetic"] for d in described) or (learned is not None and learned.get("status") != "candidate")
     body = {
@@ -208,7 +228,7 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
                   "a": round(a, 6), "b": round(b, 6), "lower": lower, "upper": upper, "ridge": RIDGE},
         "conditions": {"strata": scores["strata"], "known_count": int(cfg["score_min_known"]),
                        "known_stratum": "clean", "dpi": [dpis[0], dpis[-1]] if dpis else None,
-                       "captures": sorted({str(i.get("capture")) for i in items if i.get("capture")})},
+                       "captures": captures, **photo_extra},
         "data": {"datasets": described, "writers": writers,
                  "pairs": {"same": len(same), "different": len(diff)},
                  **({"weights_writers_overlap": sorted(set(writers) & set(learned["writers"]))} if learned else {})},
@@ -256,6 +276,11 @@ def check(body) -> None:
         ss = body.get("score_settings")
         if isinstance(ss, dict) and ss.get("dino") is not None:
             dino_maxsim.validate_stage4_settings(ss["dino"])
+        cond = body.get("conditions")
+        if isinstance(cond, dict) and "photo" in (cond.get("captures") or []):
+            min_px = cond.get("min_crop_px")
+            if isinstance(min_px, bool) or not isinstance(min_px, int) or min_px <= 0:
+                raise CalibrationError("a photo calibration must record a positive integer min_crop_px")
     except dino_maxsim.DinoError as exc:
         raise CalibrationError(str(exc)) from exc
     except (KeyError, TypeError, ValueError) as exc:

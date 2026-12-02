@@ -214,6 +214,18 @@ def _work_html(case, state) -> str:
     return "".join(parts)
 
 
+def _conditions_text(cond: dict) -> str:
+    parts = [", ".join(cond.get("strata") or [])]
+    dpi = cond.get("dpi")
+    if isinstance(dpi, list) and len(dpi) >= 2:
+        parts.append(f"{dpi[0]} to {dpi[1]} DPI")
+    if "photo" in (cond.get("captures") or []):
+        min_px = cond.get("min_crop_px")
+        parts.append(f"photo capture (min crop {min_px} px)" if min_px else "photo capture")
+    parts.append(f"{cond.get('known_count')} known signatures")
+    return "; ".join(p for p in parts if p)
+
+
 def _score_html(state) -> str:
     parts = []
     if not state["scores"]:
@@ -237,8 +249,7 @@ def _score_html(state) -> str:
             ("Likelihood ratio", f"{s['lr_text']} (log10 LR {s['log10_lr']:+.2f}){bound}"),
             ("Verbal equivalent", f"{s['verbal']} ({s['verbal_source']})"),
             ("Raw score", f"{s['score']} (0: as close to the known crops as they are to each other)"),
-            ("Tested conditions", (f"{', '.join(cond['strata'])}; {cond['dpi'][0]} to {cond['dpi'][1]} DPI; "
-                                   f"{cond['known_count']} known signatures")),
+            ("Tested conditions", _conditions_text(cond)),
             ("Pass marks time stamped", rel.get("criteria_stamp")), ("Test time stamped", rel.get("dossier_stamp")),
             ("Test result", (f"Cllr {summary.get('cllr')} (95% by writers {summary.get('cllr_ci95')}); "
                              f"misleading for Hp {(mis.get('hp') or {}).get('rate')}, "

@@ -35,6 +35,7 @@ LICENSE_USES = {
     "unknown": set(),
 }
 PERMISSION_KEYS = ("uses", "granted_by", "date", "reference")
+CAPTURES = ("scan", "photo")
 KINDS = {"genuine", "forgery-skilled", "forgery-random", "disguised", "copy", "other"}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -395,7 +396,7 @@ def _number(text: str) -> str:
     return str(int(text)) if text.isdigit() else text
 
 
-def scan_names(folder, pattern: str, genuine, forgery) -> tuple[list[dict], dict]:
+def scan_names(folder, pattern: str, genuine, forgery, capture: str = "scan") -> tuple[list[dict], dict]:
     """Items from the paths of the pictures in a folder (and its sub-folders), read with a pattern.
 
     The pattern is a regular expression for the whole path inside the folder, written with / between
@@ -403,6 +404,8 @@ def scan_names(folder, pattern: str, genuine, forgery) -> tuple[list[dict], dict
     sets whose writers are numbered again per part) and `forger` are optional. A kind word that is in
     neither list is left out and counted. The match ignores upper and lower case.
     """
+    if capture not in CAPTURES:
+        raise DatasetError(f"capture must be one of: {', '.join(CAPTURES)} (got {capture!r})")
     try:
         rule = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
@@ -435,14 +438,14 @@ def scan_names(folder, pattern: str, genuine, forgery) -> tuple[list[dict], dict
             item_id = f"{base}-{n}"          # "-" is allowed in an item id (see _ID)
         used_ids.add(item_id)
         item = {"item_id": item_id, "file": _safe_file(rel), "writer_id": writer, "kind": kind, "stratum": "clean",
-                "capture": "scan", "dpi": _image_dpi(path)}
+                "capture": capture, "dpi": _image_dpi(path)}
         if kind == "forgery-skilled" and groups.get("forger"):
             item["forger_id"] = groups["forger"]
         items.append(item)
     if not items:
         raise DatasetError(f"no picture in {folder} matches the pattern ({len(skipped)} picture(s) looked at)")
     summary = {"pattern": pattern, "genuine": list(genuine or []), "forgery": list(forgery or []),
-               "matched": len(items), "skipped": len(skipped), "skipped_examples": skipped[:5],
+               "capture": capture, "matched": len(items), "skipped": len(skipped), "skipped_examples": skipped[:5],
                "writers": len({i["writer_id"] for i in items}),
                "genuine_items": sum(i["kind"] == "genuine" for i in items),
                "forgery_items": sum(i["kind"] == "forgery-skilled" for i in items)}
@@ -450,7 +453,8 @@ def scan_names(folder, pattern: str, genuine, forgery) -> tuple[list[dict], dict
 
 
 def build_from_names(folder, title, license_class, license_name, preset=None, pattern=None, genuine=None,
-                     forgery=None, out=None, license_url=None, notes=None, dry_run: bool = False) -> dict:
+                     forgery=None, out=None, license_url=None, notes=None, dry_run: bool = False,
+                     capture: str = "scan") -> dict:
     """Make a manifest for a set whose file names say the writer and the kind (for example a public set).
 
     Public signature sets usually allow non-commercial research only: register them as research-only,
@@ -467,7 +471,7 @@ def build_from_names(folder, title, license_class, license_name, preset=None, pa
         forgery = forgery or PRESETS[preset]["forgery"]
     if not pattern:
         raise DatasetError("give a preset or a pattern")
-    items, summary = scan_names(folder, pattern, genuine, forgery)
+    items, summary = scan_names(folder, pattern, genuine, forgery, capture=capture)
     summary = {"preset": preset, "folder": prefix.rstrip("/") or ".", **summary}
     items = _rebased(items, prefix)
     if dry_run:

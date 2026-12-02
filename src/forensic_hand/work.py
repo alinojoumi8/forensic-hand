@@ -343,6 +343,10 @@ SCORE_LIMITS = [
     ("It holds only for its two propositions and inside the conditions that its test covered. A case outside "
      "them gets no score."),
 ]
+PHOTO_SCORE_LIMIT = (
+    "This calibration covers photographed signatures (no fixed scanner DPI); camera distance, perspective "
+    "distortion, lighting shadows, and phone compression can affect the score."
+)
 # Quality warnings, and the test condition (stratum) in which a calibration must have been tested to allow them.
 WARNING_STRATA = {"IMG-BLUR": "blur", "IMG-SOFT": "blur", "IMG-JPEG-QUALITY": "jpeg", "IMG-DPI-LOW": "dpi150"}
 ALWAYS_REFUSE = {"IMG-SMALL"}
@@ -429,6 +433,8 @@ def score_status(case) -> dict:
 def _condition_problems(state, crops: dict, cond: dict) -> list[str]:
     problems = []
     strata = set(cond["strata"])
+    captures = set(cond.get("captures") or [])
+    photo_ok = "photo" in captures
     for eid in sorted({c["evidence_id"] for c in crops.values()}):
         check = state["files"].get(eid)
         if check is None:
@@ -438,10 +444,26 @@ def _condition_problems(state, crops: dict, cond: dict) -> list[str]:
         for f in check["findings"]:
             if f["level"] != "warning" or f["code"] not in ALWAYS_REFUSE | set(WARNING_STRATA):
                 continue
+            if photo_ok and f["code"] == "IMG-DPI-LOW":
+                # Phone cameras commonly write dummy 72 DPI EXIF tags; photo releases gate on min_crop_px instead.
+                continue
             stratum = WARNING_STRATA.get(f["code"])
             if f["code"] in ALWAYS_REFUSE or stratum not in strata:
                 problems.append(f"{eid} has the warning {f['code']}" + (f" ({stratum})" if stratum else "")
                                 + f"; the calibration was tested on: {', '.join(sorted(strata))}")
+    if photo_ok:
+        min_px = cond.get("min_crop_px")
+        if isinstance(min_px, bool) or not isinstance(min_px, int) or min_px <= 0:
+            problems.append("the photo calibration does not record the minimum crop size of its data")
+        else:
+            for cid, crop in crops.items():
+                w, h = crop.get("width"), crop.get("height")
+                if (isinstance(w, bool) or isinstance(h, bool)
+                        or not isinstance(w, int) or not isinstance(h, int) or w <= 0 or h <= 0):
+                    problems.append(f"{cid}: its pixel size is not known, so it cannot be held to the tested photo minimum")
+                elif min(w, h) < min_px:
+                    problems.append(f"{cid}: its crop size ({w}x{h} px) is below the tested photo minimum ({min_px} px)")
+        return problems
     low, high = cond["dpi"] if cond.get("dpi") else (None, None)
     for cid, crop in crops.items():
         dpi = crop.get("dpi")
@@ -647,7 +669,7 @@ def run_score(
             "verbal_source": calibrate.VERBAL_SOURCE, "conditions": cond,
             "release_facts": {"criteria_stamp": facts["criteria_stamp"]["gen_time"],
                               "dossier_stamp": facts["dossier_stamp"]["gen_time"], "summary": facts["summary"]},
-            "limits": SCORE_LIMITS,
+            "limits": [*SCORE_LIMITS, PHOTO_SCORE_LIMIT] if "photo" in (cond.get("captures") or []) else SCORE_LIMITS,
         }
         case.ledger.append("score.computed", data)
         return data

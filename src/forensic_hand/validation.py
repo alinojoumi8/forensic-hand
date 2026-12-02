@@ -535,10 +535,18 @@ def lr_task(sets, cfg: dict, calibration: dict) -> dict:
     # them all (CodeRabbit review 23).
     item_writer = {f"{mi}:{i['item_id']}": i["writer_id"] for mi, (_, items) in enumerate(sets) for i in items}
     people = set(writers) | {item_writer[r[4]] for r in rows}
+    used_strata = set(scores["strata"])
+    lr_captures = sorted({
+        str(i.get("capture"))
+        for _, items in sets
+        for i in items
+        if i.get("capture") and i["stratum"] in used_strata and i["writer_id"] in people
+    })
     # Distinct signatures, not scans: one forgery scanned in three conditions counts once.
     hd_per_writer = {w: len({r[4] for r in rows if r[0] == w and r[1] == 0}) for w in writers}
     return {
         **head,
+        "captures": lr_captures,
         "pairs": {"same": len(same), "different": len(diff)},
         "writers": len(writers),
         "hd_pairs_min_per_writer": min(hd_per_writer.values()),
