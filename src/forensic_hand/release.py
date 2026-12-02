@@ -121,6 +121,15 @@ def _check_files(files: dict[str, bytes]) -> tuple[list[str], dict]:
         cal_dino = (calibration.get("score_settings") or {}).get("dino")
         if lr.get("dino") != cal_dino:
             problems.append("the dossier did not test the calibration's locked DINOv2 model settings")
+        cal_cond = calibration.get("conditions")
+        cal_captures = cal_cond.get("captures") if isinstance(cal_cond, dict) else None
+        if isinstance(cal_captures, list) and "photo" in cal_captures:
+            min_px = cal_cond.get("min_crop_px")
+            if isinstance(min_px, bool) or not isinstance(min_px, int) or min_px <= 0:
+                problems.append("the photo calibration does not record a valid minimum crop size (min_crop_px)")
+            lr_captures = lr.get("captures")
+            if not isinstance(lr_captures, list) or "photo" not in lr_captures:
+                problems.append("the dossier did not test photo captures required by this calibration")
         if lr.get("writers_overlap"):
             problems.append(f"{len(lr['writers_overlap'])} writer(s) of the test were also used to calibrate")
         if lr.get("weights_writers_overlap"):

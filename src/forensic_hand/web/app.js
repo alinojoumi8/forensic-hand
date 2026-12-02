@@ -983,8 +983,16 @@ function scoreDialog() {
       go.disabled = false;
       if (done && dlg.open && go.isConnected) scoreDialog();
     };
+    const condBits = [status.conditions.strata.join(", ")];
+    if (Array.isArray(status.conditions.dpi) && status.conditions.dpi.length >= 2) {
+      condBits.push(`${status.conditions.dpi.join(" to ")} DPI`);
+    }
+    if ((status.conditions.captures || []).includes("photo")) {
+      const minPx = status.conditions.min_crop_px;
+      condBits.push(minPx ? `photo capture (min crop ${minPx} px)` : "photo capture");
+    }
     parts.push(
-      el("p", { class: "muted", text: `Release ${status.release_id}. Tested conditions: ${status.conditions.strata.join(", ")}; ${status.conditions.dpi.join(" to ")} DPI.${engineNote} The release is checked again for each score.` }),
+      el("p", { class: "muted", text: `Release ${status.release_id}. Tested conditions: ${condBits.join("; ")}.${engineNote} The release is checked again for each score.` }),
       ...(isDinoRelease && status.available === false
         ? [el("p", { class: "warn", text: "PyTorch is not installed in this environment. Install forensic-hand[ml] to score with this DINOv2 release." })]
         : []),

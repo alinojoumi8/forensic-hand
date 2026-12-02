@@ -554,6 +554,19 @@ def _calibration_tie(bundle) -> str | None:
     lr_task = dossier["tasks"]["lr"]
     if not isinstance(lr_task, dict) or lr_task.get("dino") != cal_dino:
         return "its stamped test did not use the calibration's DINOv2 model settings"
+    cal_cond = calibration.get("conditions")
+    if cal_cond is not None and not isinstance(cal_cond, dict):
+        return "its calibration holds malformed conditions"
+    cal_captures = cal_cond.get("captures") if isinstance(cal_cond, dict) else None
+    if cal_captures is not None and not isinstance(cal_captures, list):
+        return "its calibration holds malformed capture conditions"
+    if isinstance(cal_captures, list) and "photo" in cal_captures:
+        min_px = cal_cond.get("min_crop_px")
+        if not _is_int(min_px) or min_px <= 0:
+            return "its photo calibration holds a malformed minimum crop size"
+        lr_captures = lr_task.get("captures")
+        if not isinstance(lr_captures, list) or "photo" not in lr_captures:
+            return "its stamped test did not cover photo captures required by the calibration"
     return None
 
 

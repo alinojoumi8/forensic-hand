@@ -13,7 +13,7 @@ from .calibrate import PROPOSITIONS, CalibrationError
 from .case import Case, CaseError
 from .checks import run_checks
 from .config import DEFAULTS
-from .datasets import PRESETS, USES, DatasetError
+from .datasets import CAPTURES, PRESETS, USES, DatasetError
 from .dino_maxsim import AGGREGATIONS as DINO_AGGREGATIONS
 from .dino_maxsim import DEFAULT_AGGREGATION as DINO_DEFAULT_AGGREGATION
 from .dino_maxsim import DEFAULT_PROFILE as DINO_DEFAULT_PROFILE
@@ -196,7 +196,7 @@ def cmd_dataset_import(args) -> int:
     done = build_from_names(args.folder, title=args.title, license_class=args.license_class,
                             license_name=args.license_name, preset=args.preset, pattern=args.pattern,
                             genuine=args.genuine, forgery=args.forgery, out=out,   # a dry run writes nothing
-                            license_url=args.license_url, dry_run=args.dry_run)
+                            license_url=args.license_url, dry_run=args.dry_run, capture=args.capture)
     facts = done["import"]
     _say(f"{facts['matched']} picture(s) match: {facts['writers']} writer(s), {facts['genuine_items']} genuine, "
          f"{facts['forgery_items']} skilled forgeries")
@@ -773,6 +773,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--license-url")
     q.add_argument("--out", help="manifest file, in the folder or in a folder above it "
                                  "(default: manifest.json in the folder)")
+    q.add_argument("--capture", choices=list(CAPTURES), default="scan",
+                   help="capture source of the pictures: scan or photo (default: %(default)s)")
     q.add_argument("--dry-run", action="store_true", help="show what matches; write nothing")
     q.set_defaults(func=cmd_dataset_import)
     q = dsub.add_parser("permit", help="record a written permission from the rights holder for more uses")

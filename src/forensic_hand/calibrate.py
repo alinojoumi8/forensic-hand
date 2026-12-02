@@ -30,6 +30,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from . import TOOL_NAME, __version__, dino_maxsim, metrics, writer
 from .config import DEFAULTS
@@ -167,6 +168,27 @@ def labelled_scores(sets, cfg: dict, propositions: str, strata=None) -> dict:
             "same": same, "diff": diff}
 
 
+def _scored_items(sets, scored_sources: set[str], used_writers: set[str], used_strata: set[str],
+                  propositions: str) -> list[tuple[object, dict]]:
+    """Return only items that actually participated as scored questioned items or clean genuine knowns."""
+    from .validation import origins
+
+    allowed_kinds = {"genuine", "forgery-skilled"} if propositions == "skilled-forgery" else {"genuine"}
+    out = []
+    for mi, (manifest, its) in enumerate(sets):
+        orig = origins(its)
+        for item in its:
+            kind = item.get("kind")
+            if kind not in allowed_kinds:
+                continue
+            stratum = item.get("stratum")
+            is_known = stratum == "clean" and kind == "genuine" and item["writer_id"] in used_writers
+            is_questioned = stratum in used_strata and f"{mi}:{orig[item['item_id']]}" in scored_sources
+            if is_known or is_questioned:
+                out.append((manifest, item))
+    return out
+
+
 def calibrate(manifest_paths, propositions: str, config: dict | None = None, strata=None) -> dict:
     """Fit a calibration on labelled data whose licence and consent allow the use "calibrate"."""
     cfg = dict(config or DEFAULTS)
@@ -195,6 +217,20 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
     fitted_diff = [min(upper, max(lower, v)) for v in raw_diff]
     items = [i for _, its in sets for i in its]
     dpis = sorted({int(v) for i in items for v in (i.get("dpi") or [])})
+    used_strata = set(scores["strata"])
+    used_writers = set(writers)
+    scored_sources = {c[2] for c in same} | {c[2] for c in diff}
+    participating = _scored_items(sets, scored_sources, used_writers, used_strata, propositions)
+    captures = sorted({str(item.get("capture")) for _, item in participating if item.get("capture")})
+    photo_extra: dict = {}
+    if "photo" in captures:
+        short_sides = []
+        for manifest, item in participating:
+            if item.get("capture") == "photo":
+                with Image.open(manifest.folder / item["file"]) as im:
+                    short_sides.append(min(im.size))
+        if short_sides:
+            photo_extra["min_crop_px"] = int(min(short_sides))
     learned = cfg.get("writer_weights")
     demo = any(d["synthetic"] for d in described) or (learned is not None and learned.get("status") != "candidate")
     body = {
@@ -208,7 +244,7 @@ def calibrate(manifest_paths, propositions: str, config: dict | None = None, str
                   "a": round(a, 6), "b": round(b, 6), "lower": lower, "upper": upper, "ridge": RIDGE},
         "conditions": {"strata": scores["strata"], "known_count": int(cfg["score_min_known"]),
                        "known_stratum": "clean", "dpi": [dpis[0], dpis[-1]] if dpis else None,
-                       "captures": sorted({str(i.get("capture")) for i in items if i.get("capture")})},
+                       "captures": captures, **photo_extra},
         "data": {"datasets": described, "writers": writers,
                  "pairs": {"same": len(same), "different": len(diff)},
                  **({"weights_writers_overlap": sorted(set(writers) & set(learned["writers"]))} if learned else {})},
@@ -256,6 +292,11 @@ def check(body) -> None:
         ss = body.get("score_settings")
         if isinstance(ss, dict) and ss.get("dino") is not None:
             dino_maxsim.validate_stage4_settings(ss["dino"])
+        cond = body.get("conditions")
+        if isinstance(cond, dict) and "photo" in (cond.get("captures") or []):
+            min_px = cond.get("min_crop_px")
+            if isinstance(min_px, bool) or not isinstance(min_px, int) or min_px <= 0:
+                raise CalibrationError("a photo calibration must record a positive integer min_crop_px")
     except dino_maxsim.DinoError as exc:
         raise CalibrationError(str(exc)) from exc
     except (KeyError, TypeError, ValueError) as exc:
