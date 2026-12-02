@@ -20,8 +20,11 @@ It helps a human examiner. **It does not decide if a signature is genuine.**
 
 ## What it does not do
 
-- No verdict. No machine learning model. No score unless a calibration passed its pre-registered test on
-  real, consented data (Stage 4); until then every case says "No score".
+- No verdict. No calibrated score unless a calibration passed its pre-registered test on
+  real, consented data (Stage 4); until then every case says "No score". An optional strictly-offline
+  Frozen DINOv2 v2 scorer (`forensic-hand[ml]`) is available for research screening (`fhand dino-score`
+  and the Workbench `DINOv2` panel) and Stage 4 calibration/release (`--dino-profile light|flagship`),
+  using SHA-256-pinned local weights only (never downloads over the network).
 - It cannot replace an examination of the original paper. The report says this each time.
 - The screening values are **not validated on real casework**. A qualified examiner decides.
 
@@ -301,12 +304,86 @@ $env:FHAND_NETWORK = "1"; .\.venv\Scripts\python.exe -m pytest
 
 ## Set up on a new computer
 
+### With Docker (easiest way to move between PCs)
+
+The Docker image bundles Python 3.14, all pinned core dependencies (without PyTorch), and OpenSSL with root certificates for time stamp checks. Private cases (`cases/`) and datasets (`data/`) are never copied into the image; they are mounted at runtime. For optional offline DINOv2 v2 scoring (`forensic-hand[ml]`), use a local Python ML environment with verified local weights.
+
+Pull the prebuilt image from Docker Hub (or build locally with `docker compose build`):
+
+```powershell
+docker compose pull fhand
+```
+
+Run any `fhand` command (files placed in `cases/` or `data/` are visible at the same relative path):
+
+```powershell
+docker compose run --rm fhand intake cases/my-case --title "My case" --questioned cases/input/questioned.pdf --known cases/input/known1.png cases/input/known2.png
+docker compose run --rm fhand verify cases/my-case
+docker compose run --rm fhand synth data/synth-s1 --writers 12 --seed 1
+```
+
+On native Linux hosts, create `cases` and `data` first and match the non-root container identity to your host UID/GID if it is not `1000:1000`:
+
+```bash
+mkdir -p cases data
+FHAND_UID=$(id -u) FHAND_GID=$(id -g) docker compose run --rm fhand verify cases/my-case
+```
+
+To pass input files from another folder on your PC without copying them first, mount that folder read-only:
+
+```powershell
+docker compose run --rm -v "C:\path\to\scans:/work/scans:ro" fhand intake cases/my-case --title "My case" --questioned scans/questioned.pdf --known scans/known1.png
+```
+
+Open the workbench in your browser (Docker publishes the port on `127.0.0.1` only):
+
+```powershell
+docker compose run --rm --service-ports workbench cases/my-case
+```
+
+Then open the `http://127.0.0.1:8765/#t=...` address printed in the terminal. Set `FHAND_PORT=9000` if port 8765 is busy.
+
+Run the test suite in Docker:
+
+```powershell
+docker compose run --rm dev
+```
+
+Move to another PC:
+
+- **With Docker Hub (fastest):** copy `docker-compose.yml` (or `git clone` the repo) onto the new PC and pull the image:
+
+```powershell
+docker compose pull fhand
+docker compose run --rm fhand --version
+```
+
+- **Offline (USB / air-gapped PC):** export the image once, copy the `.tar` file and `docker-compose.yml` (plus any `cases/` or `data/` you want to bring), and load it on the new PC:
+
+```powershell
+# On this PC:
+docker save -o forensic-hand.tar alinojoumi8/forensic-hand:latest
+
+# On the new PC:
+docker load -i forensic-hand.tar
+docker compose run --rm fhand --version
+```
+
+### Without Docker (local Python)
+
 ```powershell
 uv venv --python 3.14 .venv
 ```
 
 ```powershell
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+```
+
+Optional offline Frozen DINOv2 v2 ML extra (requires PyTorch + verified local DINOv2 hub repo & checkpoint):
+
+```powershell
+uv venv --python 3.11 .venv-ml
+uv pip install --python .venv-ml\Scripts\python.exe -e ".[ml]"
 ```
 
 ## Where things are
@@ -323,6 +400,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 | `src/forensic_hand/server.py`, `web/` | The local workbench server and the browser screen |
 | `src/forensic_hand/synth.py`, `datasets.py`, `validation.py`, `metrics.py` | Test data, licence and consent gates, validation |
 | `src/forensic_hand/writer.py` | The measures of a signature and the raw writer score (Stage 4) |
+| `src/forensic_hand/dino_maxsim.py`, `line_quality.py` | Optional offline Frozen DINOv2 v2 scorer (Ink-Patch MaxSim + native line quality) and Stage 4 calibration support |
 | `src/forensic_hand/calibrate.py` | Score to likelihood ratio: fit, bounds, calibration file (Stage 4) |
 | `src/forensic_hand/weights.py` | Learned weights for the measure groups of the writer score (training) |
 | `src/forensic_hand/prereg.py`, `release.py` | Pass marks, file time stamps and the release gate (Stage 4) |

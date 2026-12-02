@@ -17,3 +17,6 @@ build/
 
 # Generated datasets and validation output (large, reproducible from a seed)
 data/
+
+# Local marketing media renders (large binaries)
+marketing/
