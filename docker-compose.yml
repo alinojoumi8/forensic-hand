@@ -1,0 +1,52 @@
+services:
+  # Run any CLI command, e.g.:
+  #   docker compose run --rm fhand intake cases/my-case --title "My case" --questioned ...
+  #   docker compose run --rm fhand verify cases/my-case
+  #   docker compose run --rm fhand synth data/synth-s1 --writers 12 --seed 1
+  fhand:
+    image: alinojoumi8/forensic-hand:latest
+    build:
+      context: .
+      target: runtime
+    volumes:
+      - ./cases:/work/cases
+      - ./data:/work/data
+    working_dir: /work
+
+  # Run the local browser workbench (bound to 127.0.0.1 on this computer only):
+  #   docker compose run --rm --service-ports workbench cases/my-case
+  # Or with an env var:
+  #   FHAND_CASE=cases/my-case docker compose up workbench
+  workbench:
+    image: alinojoumi8/forensic-hand:latest
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "127.0.0.1:${FHAND_PORT:-8765}:${FHAND_PORT:-8765}"
+    volumes:
+      - ./cases:/work/cases
+      - ./data:/work/data
+    working_dir: /work
+    entrypoint:
+      - fhand
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${FHAND_PORT:-8765}"
+      - --no-browser
+    command: ["${FHAND_CASE:-cases/demo}"]
+
+  # Run the full test suite in Docker without installing Python on the host:
+  #   docker compose run --rm dev
+  dev:
+    image: alinojoumi8/forensic-hand:dev
+    profiles: ["dev"]
+    build:
+      context: .
+      target: dev
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: ["pytest", "--basetemp=/tmp/pytest"]

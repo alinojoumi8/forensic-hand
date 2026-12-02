@@ -1,0 +1,22 @@
+# Keep private case files and large generated datasets out of the image.
+cases/
+data/
+marketing/
+*.zip
+
+# Local environments, version control, and caches.
+.git/
+.gitignore
+.claude/
+.venv/
+.venv-ml/
+__pycache__/
+*.pyc
+.pytest_cache/
+.pytest_tmp*/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
