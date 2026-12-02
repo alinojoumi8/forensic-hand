@@ -322,6 +322,13 @@ docker compose run --rm fhand verify cases/my-case
 docker compose run --rm fhand synth data/synth-s1 --writers 12 --seed 1
 ```
 
+On native Linux hosts, create `cases` and `data` first and match the non-root container identity to your host UID/GID if it is not `1000:1000`:
+
+```bash
+mkdir -p cases data
+FHAND_UID=$(id -u) FHAND_GID=$(id -g) docker compose run --rm fhand verify cases/my-case
+```
+
 To pass input files from another folder on your PC without copying them first, mount that folder read-only:
 
 ```powershell
@@ -375,6 +382,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 Optional offline Frozen DINOv2 v2 ML extra (requires PyTorch + verified local DINOv2 hub repo & checkpoint):
 
 ```powershell
+uv venv --python 3.11 .venv-ml
 uv pip install --python .venv-ml\Scripts\python.exe -e ".[ml]"
 ```
 
